@@ -267,7 +267,12 @@ static void nr_configure_pucch(nfapi_nr_pucch_pdu_t *pucch_pdu,
     pucch_pdu->param_v4.spatialStreamIndices[i] = ssi[ant_port_start + i];
 }
 
-static void nr_fill_nfapi_pucch(nr_cell_sched_t *cell, frame_t frame, slot_t slot, const NR_sched_pucch_t *pucch, NR_UE_info_t* UE)
+/* adds the PUCCH PDU of pucch to the UL_TTI request of its slot, returns it (NULL if the request is full) */
+static nfapi_nr_pucch_pdu_t *nr_fill_nfapi_pucch(nr_cell_sched_t *cell,
+                                                 frame_t frame,
+                                                 slot_t slot,
+                                                 const NR_sched_pucch_t *pucch,
+                                                 NR_UE_info_t *UE)
 {
 
   const int index = ul_buffer_index(pucch->frame,
@@ -291,7 +296,7 @@ static void nr_fill_nfapi_pucch(nr_cell_sched_t *cell, frame_t frame, slot_t slo
 	  future_ul_tti_req->n_pdus,
 	  pucch->ul_slot,
 	  pucch->sr_flag);
-    return;
+    return NULL;
   }
   future_ul_tti_req->pdus_list[future_ul_tti_req->n_pdus].pdu_type = NFAPI_NR_UL_CONFIG_PUCCH_PDU_TYPE;
   future_ul_tti_req->pdus_list[future_ul_tti_req->n_pdus].pdu_size = sizeof(nfapi_nr_pucch_pdu_t);
@@ -335,6 +340,68 @@ static void nr_fill_nfapi_pucch(nr_cell_sched_t *cell, frame_t frame, slot_t slo
                      ant_ports_to_use,
                      cell->radio_config.spatial_stream_index,
                      cell->radio_config.pusch_AntennaPorts);
+  return pucch_pdu;
+}
+
+/* UCI on PUSCH (TS 38.213 9.2.5): when a PUCCH of the UE overlaps one of its PUSCHs in time, the UE multiplexes the
+ * HARQ-ACK and, if the PUSCH carries no aperiodic CSI, the CSI of the PUCCH in the PUSCH, and does not send the PUCCH
+ * (schedule_uci_on_pusch() of the UE). The UE needs uci-OnPUSCH for it; an SR alone stays on the PUCCH.
+ * Asks the PHY for this UCI in the PUSCH PDU and returns true when the PUCCH is not sent. */
+static bool nr_uci_on_pusch(nr_cell_sched_t *cell,
+                            const NR_UE_info_t *UE,
+                            const NR_sched_pucch_t *pucch,
+                            const nfapi_nr_pucch_pdu_t *pucch_pdu)
+{
+  const NR_PUSCH_Config_t *pusch_Config = UE->current_UL_BWP.pusch_Config;
+  if (!pusch_Config || !pusch_Config->uci_OnPUSCH || !pusch_Config->uci_OnPUSCH->choice.setup)
+    return false;
+  const NR_UCI_OnPUSCH_t *onPusch = pusch_Config->uci_OnPUSCH->choice.setup;
+  if (pucch->dai_c == 0 && pucch->csi_bits == 0)
+    return false;
+
+  const int index =
+      ul_buffer_index(pucch->frame, pucch->ul_slot, cell->frame_structure.numb_slots_frame, cell->UL_tti_req_ahead_size);
+  nfapi_nr_ul_tti_request_t *ul_tti_req = &cell->UL_tti_req_ahead[index];
+  nfapi_nr_pusch_pdu_t *pusch = NULL;
+  for (int i = 0; i < ul_tti_req->n_pdus; i++) {
+    nfapi_nr_pusch_pdu_t *p = &ul_tti_req->pdus_list[i].pusch_pdu;
+    if (ul_tti_req->pdus_list[i].pdu_type != NFAPI_NR_UL_CONFIG_PUSCH_PDU_TYPE || p->rnti != UE->rnti)
+      continue;
+    // overlap in time, as the UE checks it
+    if (pucch_pdu->start_symbol_index < p->start_symbol_index + p->nr_of_symbols
+        && pucch_pdu->start_symbol_index + pucch_pdu->nr_of_symbols > p->start_symbol_index) {
+      pusch = p;
+      break;
+    }
+  }
+  if (!pusch)
+    return false;
+
+  nfapi_nr_pusch_uci_t *uci = &pusch->pusch_uci;
+  if (!(pusch->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_UCI))
+    *uci = (nfapi_nr_pusch_uci_t){0};
+  // CSI only if the PUSCH carries no aperiodic CSI report: without HARQ-ACK nor CSI to multiplex, the PUCCH is sent
+  const bool csi = pucch->csi_bits > 0 && uci->csi_part1_bit_length == 0;
+  if (pucch->dai_c == 0 && !csi)
+    return false;
+  if (pucch->dai_c > 0) {
+    uci->harq_ack_bit_length = pucch->dai_c;
+    uci->beta_offset_harq_ack = configure_harq_beta_offset(onPusch, uci->harq_ack_bit_length);
+  }
+  if (csi) {
+    uci->csi_part1_bit_length = pucch->csi_bits;
+    uci->beta_offset_csi1 = configure_csi1_beta_offsets(onPusch, uci->csi_part1_bit_length);
+  }
+  uci->alpha_scaling = onPusch->scaling;
+  pusch->pdu_bit_map |= PUSCH_PDU_BITMAP_PUSCH_UCI;
+  LOG_D(NR_MAC,
+        "UE %04x %4d.%2d: UCI on PUSCH, %d HARQ-ACK bits, %d CSI bits\n",
+        UE->rnti,
+        pucch->frame,
+        pucch->ul_slot,
+        uci->harq_ack_bit_length,
+        uci->csi_part1_bit_length);
+  return true;
 }
 
 //Differential RSRP values Table 10.1.6.1-2 from 38.133
@@ -418,7 +485,12 @@ static void schedule_pucch_core(nr_cell_sched_t *cell, gNB_MAC_INST *nrmac, NR_U
         curr_pucch->ul_slot,
         O_ack,O_sr,
         O_csi);
-  nr_fill_nfapi_pucch(cell, frame, slot, curr_pucch, UE);
+  const nfapi_nr_pucch_pdu_t *pucch_pdu = nr_fill_nfapi_pucch(cell, frame, slot, curr_pucch, UE);
+  if (pucch_pdu && nr_uci_on_pusch(cell, UE, curr_pucch, pucch_pdu)) {
+    // the UE sends this UCI in its PUSCH, not on the PUCCH: remove the PUCCH PDU, the last one added
+    const int index = ul_buffer_index(frame, slot, cell->frame_structure.numb_slots_frame, cell->UL_tti_req_ahead_size);
+    cell->UL_tti_req_ahead[index].n_pdus--;
+  }
   memset(curr_pucch, 0, sizeof(*curr_pucch));
 }
 
@@ -1602,8 +1674,15 @@ void handle_nr_uci_pusch(gNB_MAC_INST *nrmac, nr_cell_sched_t *cell, frame_t fra
   if (IS_BIT_SET(pusch_pdu->pduBitmap, 2)) {
     const nfapi_nr_csi_part1_pdu_t *csi1_pdu = &pusch_pdu->csi_part1;
     LOG_D(NR_MAC, "CSI part 1 CRC %d\n", csi1_pdu->csi_part1_crc);
-    if (csi1_pdu->csi_part1_crc != 1)
-      extract_pusch_csi1_report(nrmac, cell, csi1_pdu, UE, frame, slot);
+    if (csi1_pdu->csi_part1_crc != 1) {
+      if (cell->radio_config.do_aperiodic_CSI_report) {
+        extract_pusch_csi1_report(nrmac, cell, csi1_pdu, UE, frame, slot);
+      } else if (UE->sc_info.csi_MeasConfig) {
+        // periodic report of a PUCCH multiplexed in this PUSCH, see nr_uci_on_pusch()
+        const nfapi_nr_uci_pucch_pdu_format_2_3_4_t uci = {.rnti = pusch_pdu->rnti, .csi_part1 = *csi1_pdu};
+        extract_pucch_csi_report(UE->sc_info.csi_MeasConfig, &uci, frame, slot, UE, nrmac, cell);
+      }
+    }
   }
   if (IS_BIT_SET(pusch_pdu->pduBitmap, 3)) {
     const nfapi_nr_csi_part2_pdu_t *csi2_pdu = &pusch_pdu->csi_part2;
