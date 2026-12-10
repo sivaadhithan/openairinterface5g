@@ -2902,9 +2902,13 @@ static void rrc_CU_process_ue_context_setup_response(MessageDef *msg_p, instance
   if (UE->ho_context && UE->ho_context->do_full_config) {
     nr_rrc_cell_container_t *ue_cell = rrc_get_pcell_for_ue(rrc, UE);
     AssertFatal(ue_cell != NULL, "cannot get source cell for UE %u\n", UE->rrc_ue_id);
-    uint32_t ssb_arfcn = get_ssb_arfcn(ue_cell);
-    const uint8_t *base_key = UE->kgnb;
-    nr_derive_key_ng_ran_star(ue_cell->info.pci, ssb_arfcn, base_key, UE->kgnb);
+    const int ssb_arfcn = get_ssb_arfcn(ue_cell);
+    if (ssb_arfcn >= 0) {
+      const uint8_t *base_key = UE->kgnb;
+      nr_derive_key_ng_ran_star(ue_cell->info.pci, ssb_arfcn, base_key, UE->kgnb);
+    } else {
+      LOG_E(NR_RRC, "UE %d: K_gNB* not derived without the SSB ARFCN of the cell\n", UE->rrc_ue_id);
+    }
   }
 
   if (resp->drbs_len > 0) {
@@ -4563,9 +4567,12 @@ void rrc_f1_ue_context_setup_for_target_du(const gNB_RRC_INST *rrc,
   free_MeasConfig(ue->measConfig);
   reset_all_measurement_ids(ue);
   ue->measConfig = nr_rrc_get_measconfig(rrc, cell->info.cell_id, ue);
-  byte_array_t *meas_config = calloc_or_fail(1, sizeof(*meas_config));
-  meas_config->buf = calloc_or_fail(1, NR_RRC_BUF_SIZE);
-  meas_config->len = do_NR_MeasConfig(ue->measConfig, meas_config->buf, NR_RRC_BUF_SIZE);
+  byte_array_t *meas_config = NULL;
+  if (ue->measConfig != NULL) { // none without the MeasurementTimingConfiguration of the cell
+    meas_config = calloc_or_fail(1, sizeof(*meas_config));
+    meas_config->buf = calloc_or_fail(1, NR_RRC_BUF_SIZE);
+    meas_config->len = do_NR_MeasConfig(ue->measConfig, meas_config->buf, NR_RRC_BUF_SIZE);
+  }
   /* Fill common fields */
   f1ap_ue_context_setup_req_t req = rrc_fill_f1_ue_context_setup(ue, cell, opt_du_ue_id);
   /* Fill target DU specific fields */
