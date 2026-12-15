@@ -866,6 +866,8 @@ typedef struct {
   float pdcch_cl_adjust;
 
   nr_power_control_t pusch_pc;
+  /// average of PUSCH SNR + 10log10(rbSize), in dB: does not depend on the allocation of a UE at P_CMAX
+  float pusch_band_snr;
   nr_power_control_t pucch_pc;
 } NR_UE_sched_ctrl_t;
 
