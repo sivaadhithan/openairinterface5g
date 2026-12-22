@@ -3682,10 +3682,24 @@ static void nr_mac_ue_transmission_timeout(gNB_MAC_INST *mac, NR_UE_info_t *UE, 
   return;
 }
 
+/* After a TransmissionActionIndicator Stop the UE leaves once it has the RRC message that came with it: done when the
+ * reconfiguration delay has elapsed and SRB1 has nothing left to send, to retransmit or waiting for its HARQ feedback */
+static bool transmission_stop_done(const NR_UE_info_t *UE)
+{
+  const NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
+  if (!nr_timer_is_active(&sched_ctrl->transm_timeout)
+      || nr_timer_elapsed_time(&sched_ctrl->transm_timeout) < nr_mac_get_reconfig_delay_slots(UE->current_DL_BWP.scs))
+    return false;
+  return sched_ctrl->rlc_status[DL_SCH_LCID_DCCH].bytes_in_buffer == 0 && sched_ctrl->feedback_dl_harq.head == -1
+         && sched_ctrl->retrans_dl_harq.head == -1;
+}
+
+/* longest time given to the RRC message that comes with a TransmissionActionIndicator Stop to reach the UE */
+#define NR_MAC_TRANSM_STOP_MAX_MS 200
+
 int nr_transmission_action_indicator_stop(gNB_MAC_INST *mac, NR_UE_info_t *UE_info)
 {
-  int delay = nr_mac_get_reconfig_delay_slots(UE_info->current_DL_BWP.scs);
-  nr_mac_ue_transmission_timeout(mac, UE_info, delay);
+  nr_mac_ue_transmission_timeout(mac, UE_info, NR_MAC_TRANSM_STOP_MAX_MS << UE_info->current_DL_BWP.scs);
   LOG_I(NR_MAC, "gNB-DU received the TransmissionActionIndicator with Stop value for UE %04x\n", UE_info->rnti);
   return 0;
 }
@@ -3765,7 +3779,7 @@ void nr_mac_update_timers(gNB_MAC_INST *mac, nr_cell_sched_t *cell)
       /* expired */
       nr_timer_stop(&sched_ctrl->transm_interrupt);
     }
-    if (nr_timer_tick(&sched_ctrl->transm_timeout)) {
+    if (nr_timer_tick(&sched_ctrl->transm_timeout) || transmission_stop_done(UE)) {
       nr_timer_stop(&sched_ctrl->transm_timeout);
       LOG_W(NR_MAC, "UE %04x link failure after transmission timeout\n", UE->rnti);
       nr_mac_trigger_link_failure(UE);
