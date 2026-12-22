@@ -859,7 +859,7 @@ static int nr_ue_process_dci_dl_10_p_rnti(NR_UE_MAC_INST_t *mac,
   const int bw_tbslbrm = current_DL_BWP ? mac->sc_info.dl_bw_tbslbrm : dlsch_pdu->BWPSize;
   dlsch_pdu->tbslbrm = nr_compute_tbslbrm(dlsch_pdu->mcs_table, bw_tbslbrm, 1);
   dlsch_pdu->n_codewords = 1;
-  dlsch_pdu->harq_process_nbr = 0;
+  dlsch_pdu->harq_process_nbr = FAPI_NR_DL_BROADCAST_HARQ_PID;
 
   /* TB scaling field for DCI 1_0 with CRC scrambled by P-RNTI/RA-RNTI/MsgB-RNTI
    * (TS 38.214 §5.1.3.2, Table 5.1.3.2-2). */
@@ -1128,8 +1128,9 @@ static int nr_ue_process_dci_dl_10(NR_UE_MAC_INST_t *mac,
 
   int nb_re_dmrs = ((dlsch_pdu->dmrsConfigType == NFAPI_NR_DMRS_TYPE1) ? 6 : 4) * dlsch_pdu->n_dmrs_cdm_groups;
   int nb_rb_oh = mac->sc_info.xOverhead_PDSCH ? nb_rb_oh = 6 * (1 + *mac->sc_info.xOverhead_PDSCH) : 0;
+  const bool broadcast = rnti_type == TYPE_SI_RNTI_ || rnti_type == TYPE_RA_RNTI_;
   NR_UE_DL_HARQ_STATUS_t *current_harq = &mac->dl_harq_info[dci->harq_pid.val][0];
-  NR_UE_DL_HARQ_STATUS_t harq_history = *current_harq;
+  NR_UE_DL_HARQ_STATUS_t harq_history = broadcast ? (NR_UE_DL_HARQ_STATUS_t){0} : *current_harq;
   // TS 38.321 5.3.1: the NDI of the first downlink assignment for this Temporary C-RNTI is considered toggled
   const bool first_tc_rnti_assignment = rnti_type == TYPE_TC_RNTI_ && !mac->msg3_C_RNTI && !mac->ra.t_crnti_dl_assigned;
   if (first_tc_rnti_assignment)
@@ -1155,7 +1156,7 @@ static int nr_ue_process_dci_dl_10(NR_UE_MAC_INST_t *mac,
   dlsch_pdu->tbslbrm = nr_compute_tbslbrm(dlsch_pdu->mcs_table, bw_tbslbrm, 1);
 
   /* HARQ_PROCESS_NUMBER (only if CRC scrambled by C-RNTI or CS-RNTI or new-RNTI or TC-RNTI)*/
-  dlsch_pdu->harq_process_nbr = dci->harq_pid.val;
+  dlsch_pdu->harq_process_nbr = broadcast ? FAPI_NR_DL_BROADCAST_HARQ_PID : dci->harq_pid.val;
   /* TB_SCALING (only if CRC scrambled by P-RNTI or RA-RNTI) */
   // according to TS 38.214 Table 5.1.3.2-3
   if (dci->tb_scaling > 3) {
@@ -1208,7 +1209,7 @@ static int nr_ue_process_dci_dl_10(NR_UE_MAC_INST_t *mac,
                       get_delta_for_k2(mac->current_UL_BWP->scs) + get_j_for_k2(mac->current_UL_BWP->scs));
   }
 
-  if (rnti_type != TYPE_RA_RNTI_ && rnti_type != TYPE_SI_RNTI_) {
+  if (!broadcast) {
     if (!get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, dci->harq_pid.val)) {
       feedback_ti = 1 + dci->pdsch_to_harq_feedback_timing_indicator.val + ntn_ue_koffset;
       if (feedback_ti < GET_DURATION_RX_TO_TX(mac, dlsch_pdu->SubcarrierSpacing)) {
@@ -1224,11 +1225,12 @@ static int nr_ue_process_dci_dl_10(NR_UE_MAC_INST_t *mac,
     }
   }
 
-  commit_dl_harq_history(current_harq, &harq_history);
+  if (!broadcast)
+    commit_dl_harq_history(current_harq, &harq_history);
   if (first_tc_rnti_assignment)
     mac->ra.t_crnti_dl_assigned = true;
 
-  if (rnti_type != TYPE_RA_RNTI_ && rnti_type != TYPE_SI_RNTI_) {
+  if (!broadcast) {
     if (!get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, dci->harq_pid.val)) {
       // set the harq status at MAC for feedback
       const int tpc[] = {-1, 0, 1, 3};
@@ -1279,8 +1281,8 @@ static int nr_ue_process_dci_dl_10(NR_UE_MAC_INST_t *mac,
         feedback_ti);
 
   dlsch_pdu->k1_feedback = feedback_ti;
-  dlsch_pdu->harq_feedback_disabled = rnti_type != TYPE_RA_RNTI_ && rnti_type != TYPE_SI_RNTI_
-                                      && get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, dci->harq_pid.val);
+  dlsch_pdu->harq_feedback_disabled =
+      !broadcast && get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, dci->harq_pid.val);
 
   LOG_D(MAC, "(nr_ue_procedures.c) pdu_type=%d\n", dl_conf_req->pdu_type);
 

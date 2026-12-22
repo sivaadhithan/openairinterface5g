@@ -260,7 +260,7 @@ void term_nr_ue_signal(PHY_VARS_NR_UE *ue)
   sl_ue_free(ue);
 }
 
-void free_nr_ue_dl_harq(NR_DL_UE_HARQ_t harq_list[2][NR_MAX_HARQ_PROCESSES], int number_of_processes, int num_rb)
+void free_nr_ue_dl_harq(NR_DL_UE_HARQ_t harq_list[2][FAPI_NR_DL_NUM_HARQ], int number_of_processes, int num_rb)
 {
   for (int j=0; j < 2; j++) {
     for (int i = 0; i < number_of_processes; i++) {
@@ -325,7 +325,7 @@ void term_nr_ue_transport(PHY_VARS_NR_UE *ue)
 {
   const int N_RB_DL = ue->frame_parms.N_RB_DL;
   const int N_RB_UL = ue->frame_parms.N_RB_UL;
-  free_nr_ue_dl_harq(ue->dl_harq_processes, NR_MAX_HARQ_PROCESSES, N_RB_DL);
+  free_nr_ue_dl_harq(ue->dl_harq_processes, FAPI_NR_DL_NUM_HARQ, N_RB_DL);
   free_nr_ue_ul_harq(ue->ul_harq_processes, NR_MAX_HARQ_PROCESSES, N_RB_UL, ue->frame_parms.nb_antennas_tx);
   free_nr_ue_pdsch_buffers(ue->pdsch_scratch, ue->pdsch_num_actors);
   free_and_zero(ue->pdsch_scratch);
@@ -353,7 +353,7 @@ static int nr_max_ldpc_segments(int num_rb, int layers)
   return (n_info + 24 + 8423) / 8424;
 }
 
-void nr_init_dl_harq_processes(NR_DL_UE_HARQ_t harq_list[2][NR_MAX_HARQ_PROCESSES],
+void nr_init_dl_harq_processes(NR_DL_UE_HARQ_t harq_list[2][FAPI_NR_DL_NUM_HARQ],
                                int number_of_processes,
                                int num_rb,
                                int max_layers)
@@ -478,7 +478,7 @@ void nr_init_pdsch_buffers(pdsch_scratch_t *buffers, int num_actors, const NR_DL
 void init_nr_ue_transport(PHY_VARS_NR_UE *ue)
 {
   nr_init_dl_harq_processes(ue->dl_harq_processes,
-                            NR_MAX_HARQ_PROCESSES,
+                            FAPI_NR_DL_NUM_HARQ,
                             ue->frame_parms.N_RB_DL,
                             min(ue->frame_parms.nb_antennas_rx, NR_MAX_NB_LAYERS));
   nr_init_ul_harq_processes(ue->ul_harq_processes, NR_MAX_HARQ_PROCESSES, ue->frame_parms.N_RB_UL, ue->frame_parms.nb_antennas_tx);
@@ -503,7 +503,7 @@ void init_phy_nr_measurements(PHY_VARS_NR_UE *ue)
 
 void clean_UE_harq(PHY_VARS_NR_UE *UE)
 {
-  for (int harq_pid = 0; harq_pid < NR_MAX_HARQ_PROCESSES; harq_pid++) {
+  for (int harq_pid = 0; harq_pid < FAPI_NR_DL_NUM_HARQ; harq_pid++) {
     for (int i = 0; i < 2; i++) {
       NR_DL_UE_HARQ_t *dl_harq_process = &UE->dl_harq_processes[i][harq_pid];
       init_downlink_harq_status(dl_harq_process);

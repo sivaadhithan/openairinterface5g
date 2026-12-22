@@ -14,6 +14,11 @@
 #include "common/utils/nr/nr_common.h"
 #include "executables/position_interface.h"
 
+/// PDSCH scheduled with SI-RNTI, P-RNTI or RA-RNTI: the DCI carries no HARQ process number and the transport block
+/// must not disturb the numbered HARQ processes (TS 38.321 5.3.2.1, dedicated broadcast HARQ process)
+#define FAPI_NR_DL_BROADCAST_HARQ_PID NR_MAX_HARQ_PROCESSES
+#define FAPI_NR_DL_NUM_HARQ (NR_MAX_HARQ_PROCESSES + 1)
+
 #define NFAPI_UE_MAX_NUM_CB 8
 #define NFAPI_MAX_NUM_UL_PDU 255
 #define NFAPI_MAX_NUM_CSI_RATEMATCH 4
@@ -494,6 +499,7 @@ typedef struct {
   uint8_t zp_csi_rs_trigger;
   uint8_t n_codewords;
   fapi_nr_dl_cw_info_t cw_info[2];
+  /// FAPI_NR_DL_BROADCAST_HARQ_PID for SI-RNTI, P-RNTI and RA-RNTI
   uint8_t harq_process_nbr;
   vrb_to_prb_mapping_t vrb_to_prb_mapping;
   uint8_t dai;
