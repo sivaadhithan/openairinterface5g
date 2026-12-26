@@ -328,7 +328,7 @@ void nr_schedule_rx_prach(PHY_VARS_gNB *gNB, int SFN, int Slot, nfapi_nr_prach_p
       .Xu = gNB->X_u,
       .rx_prach = &gNB->rx_prach,
       // TODO can be made permanently allocated?
-      .prach_buf = calloc_or_fail(1, sizeof(c16_t) * prach.nb_rx * NUMBER_OF_NR_RU_PRACH_OCCASIONS_MAX * NR_PRACH_SEQ_LEN_L),
+      .prach_buf = calloc_or_fail(1, sizeof(c16_t) * num_rx_per_beam * NUMBER_OF_NR_RU_PRACH_OCCASIONS_MAX * NR_PRACH_SEQ_LEN_L),
   };
   const int num_beams = prach_pdu->beamforming.dig_bf_interface;
   int n_symb = get_nr_prach_duration(prach_pdu->prach_format);
