@@ -85,7 +85,7 @@ static void nr_ue_scheduled_response_dl(NR_UE_MAC_INST_t *mac,
                                         fapi_nr_dl_config_request_t *dl_config,
                                         nr_phy_data_t *phy_data)
 {
-  AssertFatal(dl_config->number_pdus < FAPI_NR_DL_CONFIG_LIST_NUM,
+  AssertFatal(dl_config->number_pdus <= FAPI_NR_DL_CONFIG_LIST_NUM,
               "dl_config->number_pdus %d out of bounds\n",
               dl_config->number_pdus);
 
@@ -111,7 +111,10 @@ static void nr_ue_scheduled_response_dl(NR_UE_MAC_INST_t *mac,
         phy_data->prs[phy_data->num_prs++] = pdu->prs_config_pdu;
         break;
       case FAPI_NR_DL_CONFIG_TYPE_CSI_RS:
-        AssertFatal(phy_data->num_csirs < MAX_CSI_RES_SLOT, "CSI resources per slot exceeded limit\n");
+        if (phy_data->num_csirs >= MAX_CSI_RES_SLOT) {
+          LOG_E(PHY, "more than %d CSI-RS resources in a slot, the last ones are not measured\n", MAX_CSI_RES_SLOT);
+          break;
+        }
         const int c = phy_data->num_csirs;
         if (phy_data->csirs_vars[c].active) {
           AssertFatal(false, "Resource should not be active before its configured\n");

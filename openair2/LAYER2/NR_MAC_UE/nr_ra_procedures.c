@@ -206,25 +206,20 @@ static void config_preamble_index(NR_UE_MAC_INST_t *mac)
     // included in groupBconfigured Random Access Preambles belong to Random Access Preambles group A.
     // The remaining Random Access Preambles associated with the SSB belong to Random Access Preambles group B (if configured)
     select_preamble_group(mac);
-    if (nr_rach_ConfigCommon->groupBconfigured) {
+    if (nr_rach_ConfigCommon->groupBconfigured
+        && nr_rach_ConfigCommon->groupBconfigured->numberOfRA_PreamblesGroupA < nb_of_preambles) {
       groupBconfigured = true;
       preamb_ga = nr_rach_ConfigCommon->groupBconfigured->numberOfRA_PreamblesGroupA;
     }
   } else {
     NR_RACH_ConfigCommonTwoStepRA_r16_t *twostep = &mac->current_UL_BWP->msgA_ConfigCommon_r16->rach_ConfigCommonTwoStepRA_r16;
-    AssertFatal(twostep->groupB_ConfiguredTwoStepRA_r16 == NULL, "GroupB preambles not supported for 2-step RA\n");
     ra->RA_GroupA = true;
-    // The field is mandatory present if the 2-step random access type occasions are shared with 4-step random access type,
-    // otherwise the field is not present
-    bool sharedROs = twostep->msgA_CB_PreamblesPerSSB_PerSharedRO_r16 != NULL;
-    AssertFatal(sharedROs == false, "Shared ROs between 2- and 4-step RA not supported\n");
     if (twostep->msgA_TotalNumberOfRA_Preambles_r16)
       nb_of_preambles = *twostep->msgA_TotalNumberOfRA_Preambles_r16;
   }
 
   int groupOffset = 0;
   if (groupBconfigured) {
-    AssertFatal(preamb_ga < nb_of_preambles, "Nb of preambles for groupA not compatible with total number of preambles\n");
     if (!ra->RA_GroupA) { // groupB
       groupOffset = preamb_ga;
       nb_of_preambles = nb_of_preambles - preamb_ga;
@@ -237,7 +232,7 @@ static void config_preamble_index(NR_UE_MAC_INST_t *mac)
   if (ra->ssb_ro_config.ssb_per_ro < 1)
     ra->ra_PreambleIndex = groupOffset + rand_preamb;
   else {
-    int ssb_pr_idx = mac->ssb_list.nb_ssb_per_index[mac->mib_ssb] % (int)ra->ssb_ro_config.ssb_per_ro;
+    int ssb_pr_idx = max(mac->ssb_list.nb_ssb_per_index[mac->mib_ssb], 0) % (int)ra->ssb_ro_config.ssb_per_ro;
     ra->ra_PreambleIndex = groupOffset + (ssb_pr_idx * ra->ssb_ro_config.preambles_per_ssb) + rand_preamb;
   }
 }
@@ -261,10 +256,11 @@ static void configure_ra_preamble(NR_UE_MAC_INST_t *mac)
       ra->ro_mask_index = ra->pdcch_order.prach_mask;
     } else if (rach_ConfigDedicated && rach_ConfigDedicated->cfra) {
       NR_CFRA_t *cfra = rach_ConfigDedicated->cfra;
-      AssertFatal(cfra->occasions == NULL, "Dedicated PRACH occasions for CFRA not supported\n");
-      AssertFatal(cfra->resources.present == NR_CFRA__resources_PR_ssb, "SSB-based CFRA supported only\n");
+      const bool supported = !cfra->occasions && cfra->resources.present == NR_CFRA__resources_PR_ssb;
+      if (!supported)
+        LOG_E(NR_MAC, "Dedicated PRACH occasions or CSI-RS resources not supported for CFRA\n");
       struct NR_CFRA__resources__ssb *ssb_list = cfra->resources.choice.ssb;
-      for (int i = 0; i < ssb_list->ssb_ResourceList.list.count; i++) {
+      for (int i = 0; supported && i < ssb_list->ssb_ResourceList.list.count; i++) {
         NR_CFRA_SSB_Resource_t *res = ssb_list->ssb_ResourceList.list.array[i];
         // TODO select an SSB with SS-RSRP above rsrp-ThresholdSSB amongst the associated SSBs
         if (res->ssb == mac->mib_ssb) {
@@ -288,8 +284,9 @@ static void configure_ra_preamble(NR_UE_MAC_INST_t *mac)
       AssertFatal(rach_ConfigDedicated->ext1 && rach_ConfigDedicated->ext1->cfra_TwoStep_r16,
                   "Two-step CFRA should be configured here\n");
       NR_CFRA_TwoStep_r16_t *cfra = rach_ConfigDedicated->ext1->cfra_TwoStep_r16;
-      AssertFatal(cfra->occasionsTwoStepRA_r16 == NULL, "Dedicated PRACH occasions for CFRA not supported\n");
-      for (int i = 0; i < cfra->resourcesTwoStep_r16.ssb_ResourceList.list.count; i++) {
+      if (cfra->occasionsTwoStepRA_r16)
+        LOG_E(NR_MAC, "Dedicated PRACH occasions not supported for CFRA\n");
+      for (int i = 0; !cfra->occasionsTwoStepRA_r16 && i < cfra->resourcesTwoStep_r16.ssb_ResourceList.list.count; i++) {
         NR_CFRA_SSB_Resource_t *res = cfra->resourcesTwoStep_r16.ssb_ResourceList.list.array[i];
         if (res->ssb == mac->mib_ssb) {
           ssb = mac->mib_ssb;
@@ -306,15 +303,23 @@ static void configure_ra_preamble(NR_UE_MAC_INST_t *mac)
       config_preamble_index(mac);
     }
   }
-  AssertFatal(ssb >= 0, "Something wrong! RA resource selection didn't set any SSB\n");
+  // TODO not sure how to handle the RO mask when it is limiting the RO occasions
+  if (ssb < 0 || mac->ssb_list.nb_ssb_per_index[ssb] < 0 || ra->ro_mask_index > 0) {
+    // no usable contention-free resource for this SSB: contention-based random access (38.321 5.1.2), C-RNTI in Msg3
+    LOG_W(NR_MAC, "[UE %d] no contention-free resource for SSB %d, contention-based random access\n", mac->ue_id, mac->mib_ssb);
+    if (ra->cfra)
+      mac->msg3_C_RNTI = true;
+    ra->cfra = false;
+    ra->pdcch_order.active = false;
+    ra->ro_mask_index = -1;
+    ssb = mac->mib_ssb;
+    config_preamble_index(mac);
+  }
   // setting the RA ssb value as the progressive number of SSB transmitted
   // non-transmitted SSBs are not taken into account
-  int ssb_idx = mac->ssb_list.nb_ssb_per_index[ssb];
+  int ssb_idx = max(mac->ssb_list.nb_ssb_per_index[ssb], 0); // < 0: our SSB is missing in ssb-PositionsInBurst
   ra->new_ssb = ssb != ssb_idx ? true : false;
   ra->ra_ssb = ssb_idx;
-
-  // TODO not sure how to handle the RO mask when it is limiting the RO occasions
-  AssertFatal(ra->ro_mask_index <= 0, "Handling of RACH occasion masking indication not implemented\n");
 }
 
 static bool check_mixed_slot_prach(frame_structure_t *fs, int slot, int start_prach, int end_prach)
@@ -693,15 +698,16 @@ static void setup_ra_response_window(NR_UE_MAC_INST_t *mac,
     if (msgB_ResponseWindow)
       respwind_value = nr_get_RA_window_2Step_v16(*msgB_ResponseWindow);
     if (twostep->ext1 && twostep->ext1->msgB_ResponseWindow_v1700) {
-      AssertFatal(msgB_ResponseWindow == NULL,
-                  "The network does not configure msgB-ResponseWindow-r16 simultaneously with msgB-ResponseWindow-v1700\n");
       msgB_ResponseWindow = twostep->ext1->msgB_ResponseWindow_v1700;
       if (msgB_ResponseWindow)
         respwind_value = nr_get_RA_window_2Step_v17(*msgB_ResponseWindow);
     }
     // The network configures a value lower than or equal to 40ms
     int slots_40ms = 4 * slots_per_frame;
-    AssertFatal(respwind_value != 0 && respwind_value <= slots_40ms, "Invalid MSGB response window value\n");
+    if (respwind_value == 0 || respwind_value > slots_40ms) {
+      LOG_E(NR_MAC, "Invalid MSGB response window of %d slots, using %d\n", respwind_value, slots_40ms);
+      respwind_value = slots_40ms;
+    }
   } else {
     AssertFatal(ra->ra_type == RA_4_STEP, "Invalid RA type\n");
     long *response_window = NULL;
@@ -810,7 +816,15 @@ bool init_RA(NR_UE_MAC_INST_t *mac)
   // and if the contention-free Random Access Resources for beam failure recovery request for 4-step RA type
   // have been explicitly provided by RRC for the BWP selected for Random Access procedure
 
-  NR_RACH_ConfigCommonTwoStepRA_r16_t *twostep_conf = NULL;
+  // 2-step RA: no preamble group B, no RACH occasion shared with the 4-step RA
+  NR_RACH_ConfigCommonTwoStepRA_r16_t *twostep_conf =
+      current_UL_BWP->msgA_ConfigCommon_r16 ? &current_UL_BWP->msgA_ConfigCommon_r16->rach_ConfigCommonTwoStepRA_r16 : NULL;
+  if (twostep_conf
+      && (twostep_conf->groupB_ConfiguredTwoStepRA_r16 || twostep_conf->msgA_CB_PreamblesPerSSB_PerSharedRO_r16
+          || !twostep_conf->msgA_RSRP_Threshold_r16)) { // the threshold is mandatory with a 4-step RA configuration
+    LOG_E(NR_MAC, "2-step RA configuration not supported, using 4-step RA\n");
+    twostep_conf = NULL;
+  }
   NR_RACH_ConfigDedicated_t *rach_Dedicated = ra->rach_ConfigDedicated;
 
   // if the Random Access procedure is initiated by PDCCH order
@@ -825,7 +839,9 @@ bool init_RA(NR_UE_MAC_INST_t *mac)
     ra->cfra = true;
   } else {
     bool twostep_cfra = (rach_Dedicated && rach_Dedicated->ext1) ? (rach_Dedicated->ext1->cfra_TwoStep_r16 ? true : false) : false;
-    if (twostep_cfra) {
+    if (twostep_cfra && !twostep_conf)
+      mac->msg3_C_RNTI = true; // contention-based instead
+    if (twostep_cfra && twostep_conf) {
       // if the Random Access procedure was initiated for reconfiguration with sync and
       // if the contention-free Random Access Resources for 2-step RA type have been explicitly provided in rach-ConfigDedicated
       LOG_I(MAC, "Initialization of 2-Step CFRA procedure\n");
@@ -833,21 +849,12 @@ bool init_RA(NR_UE_MAC_INST_t *mac)
       ra->cfra = true;
     } else {
       bool twostep = false;
-      if (current_UL_BWP->msgA_ConfigCommon_r16) {
-        twostep_conf = &current_UL_BWP->msgA_ConfigCommon_r16->rach_ConfigCommonTwoStepRA_r16;
-        if (nr_rach_ConfigCommon) {
-          // if the BWP selected for Random Access procedure is configured with both 2- and 4-step RA type Random Access Resources
-          // and the RSRP of the downlink pathloss reference is above msgA-RSRP-Threshold
-          AssertFatal(twostep_conf->msgA_RSRP_Threshold_r16,
-                      "msgA_RSRP_Threshold_r16 is mandatory present if both 2-step and 4-step random access types are configured\n");
-          // For thresholds the RSRP value is (IE value – 156) dBm except for the IE 127 in which case the actual value is infinity
-          int rsrp_msga_thr = *twostep_conf->msgA_RSRP_Threshold_r16 - 156;
-          if (*twostep_conf->msgA_RSRP_Threshold_r16 != 127 && mac->ssb_measurements[mac->mib_ssb].ssb_rsrp_dBm > rsrp_msga_thr)
-            twostep = true;
-        } else {
-          // if the BWP selected for Random Access procedure is only configured with 2-step RA type Random Access
-          twostep = true;
-        }
+      if (twostep_conf) {
+        // the BWP selected for Random Access procedure is configured with both 2- and 4-step RA type Random Access Resources:
+        // 2-step if the RSRP of the downlink pathloss reference is above msgA-RSRP-Threshold
+        // For thresholds the RSRP value is (IE value – 156) dBm except for the IE 127 in which case the actual value is infinity
+        const int thr = *twostep_conf->msgA_RSRP_Threshold_r16;
+        twostep = thr != 127 && mac->ssb_measurements[mac->mib_ssb].ssb_rsrp_dBm > thr - 156;
       }
       if (twostep) {
         LOG_I(MAC, "Initialization of 2-Step CBRA procedure\n");
@@ -974,7 +981,11 @@ static uint8_t *fill_msg3_pdu_from_rlc(NR_UE_MAC_INST_t *mac, uint8_t *pdu, int 
                                        0, // SRB0 for messages sent in MSG3
                                        TBS_max - sizeof(NR_MAC_SUBHEADER_FIXED), /* size of mac_ce above */
                                        (char *)pdu);
-  AssertFatal(len > 0, "no data for Msg3/MsgA_PUSCH\n");
+  if (len < sizeof(ra->cont_res_id)) {
+    // RRC may not have given the next CCCH SDU yet, or the grant is too small
+    LOG_W(NR_MAC, "[UE %d] no data for Msg3/MsgA_PUSCH in %d bytes\n", mac->ue_id, TBS_max);
+    return NULL;
+  }
   // UE Contention Resolution Identity
   // Store the first 48 bits belonging to the uplink CCCH SDU within Msg3 to determine whether or not the
   // Random Access Procedure has been successful after reception of Msg4
@@ -984,14 +995,18 @@ static uint8_t *fill_msg3_pdu_from_rlc(NR_UE_MAC_INST_t *mac, uint8_t *pdu, int 
   return pdu;
 }
 
-void nr_get_Msg3_MsgA_PUSCH_payload(NR_UE_MAC_INST_t *mac, uint8_t *buf, int TBS_max)
+bool nr_get_Msg3_MsgA_PUSCH_payload(NR_UE_MAC_INST_t *mac, uint8_t *buf, int TBS_max)
 {
   RA_config_t *ra = &mac->ra;
 
   // we already stored MSG3 in the buffer, we can use that
   if (ra->Msg3_buffer) {
     memcpy(buf, ra->Msg3_buffer, sizeof(uint8_t) * TBS_max);
-    return;
+    return true;
+  }
+  if (TBS_max < sizeof(NR_MAC_SUBHEADER_FIXED) + sizeof(uint16_t)) { // C-RNTI MAC CE, smaller than a CCCH SDU
+    LOG_W(NR_MAC, "[UE %d] %d bytes are not enough for Msg3/MsgA_PUSCH\n", mac->ue_id, TBS_max);
+    return false;
   }
 
   uint8_t *pdu = buf;
@@ -1000,7 +1015,8 @@ void nr_get_Msg3_MsgA_PUSCH_payload(NR_UE_MAC_INST_t *mac, uint8_t *buf, int TBS
   else
     pdu = fill_msg3_pdu_from_rlc(mac, pdu, TBS_max);
 
-  AssertFatal(TBS_max >= pdu - buf, "Allocated resources are not enough for Msg3/MsgA_PUSCH!\n");
+  if (!pdu)
+    return false;
   // Padding: fill remainder with 0
   LOG_D(NR_MAC, "Remaining %ld bytes, filling with padding\n", pdu - buf);
   while (pdu < buf + TBS_max - sizeof(NR_MAC_SUBHEADER_FIXED)) {
@@ -1009,6 +1025,7 @@ void nr_get_Msg3_MsgA_PUSCH_payload(NR_UE_MAC_INST_t *mac, uint8_t *buf, int TBS
   }
   ra->Msg3_buffer = calloc_or_fail(TBS_max, sizeof(uint8_t));
   memcpy(ra->Msg3_buffer, buf, sizeof(uint8_t) * TBS_max);
+  return true;
 }
 
 // Handlig successful RA completion @ MAC layer

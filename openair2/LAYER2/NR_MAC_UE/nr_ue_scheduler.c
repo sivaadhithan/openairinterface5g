@@ -321,7 +321,7 @@ static void ul_layers_config(NR_UE_MAC_INST_t *mac, nfapi_nr_ue_pusch_pdu_t *pus
 
   /* PRECOD_NBR_LAYERS */
   // 0 bits if the higher layer parameter txConfig = nonCodeBook
-  if (*pusch_Config->txConfig == NR_PUSCH_Config__txConfig_codebook){
+  if (pusch_Config && pusch_Config->txConfig && *pusch_Config->txConfig == NR_PUSCH_Config__txConfig_codebook) {
     // The UE shall transmit PUSCH using the same antenna port(s) as the SRS port(s) in the SRS resource indicated by the DCI format 0_1
     // 38.214  Section 6.1.1
     uint8_t n = get_pusch_nb_antenna_ports(pusch_Config, srs_config, dci->srs_resource_indicator);
@@ -329,17 +329,21 @@ static void ul_layers_config(NR_UE_MAC_INST_t *mac, nfapi_nr_ue_pusch_pdu_t *pus
   }
 }
 
-static void fill_pusch_uci_struct(const NR_PUSCH_Config_t *pusch_Config,
+static bool fill_pusch_uci_struct(const NR_PUSCH_Config_t *pusch_Config,
                                   const nfapi_nr_ue_csi_payload_t *csi_payload,
                                   nfapi_nr_ue_pusch_pdu_t *pusch_config_pdu)
 {
+  if (!pusch_Config || !pusch_Config->uci_OnPUSCH) {
+    LOG_E(NR_MAC, "UCI on PUSCH needs to be configured to send CSI on PUSCH\n");
+    return false;
+  }
   pusch_config_pdu->pusch_uci.csi_payload = *csi_payload;
-  AssertFatal(pusch_Config && pusch_Config->uci_OnPUSCH, "UCI on PUSCH need to be configured\n");
   NR_UCI_OnPUSCH_t *onPusch = pusch_Config->uci_OnPUSCH->choice.setup;
   pusch_config_pdu->pusch_uci.beta_offset_harq_ack = configure_harq_beta_offset(onPusch, pusch_config_pdu->pusch_uci.harq_ack_bit_length);
   pusch_config_pdu->pusch_uci.beta_offset_csi1 = configure_csi1_beta_offsets(onPusch, pusch_config_pdu->pusch_uci.csi_payload.p1_bits);
   pusch_config_pdu->pusch_uci.beta_offset_csi2 = configure_csi2_beta_offsets(onPusch, pusch_config_pdu->pusch_uci.csi_payload.p2_bits);
   pusch_config_pdu->pusch_uci.alpha_scaling = onPusch->scaling;
+  return true;
 }
 
 // Configuration of Msg3 PDU according to clauses:
@@ -558,7 +562,8 @@ int nr_config_pusch_pdu(NR_UE_MAC_INST_t *mac,
     pusch_config_pdu->ulsch_indicator = dci->ulsch_indicator;
     if (dci->csi_request.nbits > 0 && dci->csi_request.val > 0) {
       AssertFatal(csi_report, "CSI report needs to be present in case of CSI request\n");
-      fill_pusch_uci_struct(pusch_Config, csi_report, pusch_config_pdu);
+      if (!fill_pusch_uci_struct(pusch_Config, csi_report, pusch_config_pdu))
+        return -1;
     } else {
       pusch_config_pdu->pusch_uci.csi_payload.p1_bits = 0;
       pusch_config_pdu->pusch_uci.csi_payload.p2_bits = 0;
@@ -649,8 +654,10 @@ int nr_config_pusch_pdu(NR_UE_MAC_INST_t *mac,
       if (!NR_DMRS_ulconfig || !NR_DMRS_ulconfig->transformPrecodingEnabled ||
           (!NR_DMRS_ulconfig->transformPrecodingEnabled->sequenceGroupHopping && !NR_DMRS_ulconfig->transformPrecodingEnabled->sequenceHopping))
         pusch_config_pdu->dfts_ofdm.low_papr_sequence_number = 0;
-      else
-        AssertFatal(1==0,"SequenceGroupHopping or sequenceHopping are NOT Supported\n");
+      else {
+        LOG_E(NR_MAC, "SequenceGroupHopping or sequenceHopping are not supported, ignoring the UL grant\n");
+        return -1;
+      }
 
       LOG_D(NR_MAC,
             "TRANSFORM PRECODING IS ENABLED. CDM groups: %d, U: %d \n",
@@ -897,7 +904,10 @@ bool nr_ue_aperiodic_csi_reporting(NR_UE_MAC_INST_t *mac,
     return false;
   int n_states = aperiodicTriggerStateList->list.count;
   int n_ts = csi_request.nbits;
-  AssertFatal(n_states <= ((1 << n_ts) - 1), "Case of subselection indication of trigger states not supported yet\n");
+  if (n_states > (1 << n_ts) - 1) {
+    LOG_E(NR_MAC, "Subselection of aperiodic CSI trigger states not supported\n");
+    return false;
+  }
   // A non-zero codepoint of the CSI request field in the DCI is mapped to a CSI triggering state
   // according to the order of the associated positions of the up to (2^n_ts -1) trigger states
   // in CSI-AperiodicTriggerStateList with codepoint 1 mapped to the triggering state in the first position
@@ -906,8 +916,10 @@ bool nr_ue_aperiodic_csi_reporting(NR_UE_MAC_INST_t *mac,
   if (state >= n_states)
     return false;
   NR_CSI_AperiodicTriggerState_t *trigger_state = aperiodicTriggerStateList->list.array[state];
-  AssertFatal(trigger_state->associatedReportConfigInfoList.list.count == 1,
-              "Cannot handle more than 1 report configuration per state\n");
+  if (trigger_state->associatedReportConfigInfoList.list.count != 1) {
+    LOG_E(NR_MAC, "Cannot handle more than 1 report configuration per aperiodic CSI trigger state\n");
+    return false;
+  }
   NR_CSI_AssociatedReportConfigInfo_t *reportconfig = trigger_state->associatedReportConfigInfoList.list.array[0];
   NR_CSI_ReportConfigId_t id = reportconfig->reportConfigId;
   NR_CSI_MeasConfig_t *csi_measconfig = mac->sc_info.csi_MeasConfig;
@@ -916,7 +928,8 @@ bool nr_ue_aperiodic_csi_reporting(NR_UE_MAC_INST_t *mac,
   const int n_cfg = has_cfg ? csi_measconfig->csi_ReportConfigToAddModList->list.count : 0;
   for (int c = 0; c < n_cfg; c++) {
     NR_CSI_ReportConfig_t *report_config = csi_measconfig->csi_ReportConfigToAddModList->list.array[c];
-    if (report_config->reportConfigId == id) {
+    if (report_config->reportConfigId == id
+        && report_config->reportConfigType.present == NR_CSI_ReportConfig__reportConfigType_PR_aperiodic) {
       struct NR_CSI_ReportConfig__reportConfigType__aperiodic__reportSlotOffsetList *offset_list =
           &report_config->reportConfigType.choice.aperiodic->reportSlotOffsetList;
       if (tda < 0 || tda >= offset_list->list.count)
@@ -927,7 +940,10 @@ bool nr_ue_aperiodic_csi_reporting(NR_UE_MAC_INST_t *mac,
       break;
     }
   }
-  AssertFatal(found >= 0, "Couldn't find csi-ReportConfig with ID %ld\n", id);
+  if (found < 0) {
+    LOG_E(NR_MAC, "Couldn't find aperiodic csi-ReportConfig with ID %ld\n", id);
+    return false;
+  }
   *csi = nr_get_csi_payload(mac, found, ON_PUSCH, csi_measconfig);
   return true;
 }
@@ -1040,6 +1056,8 @@ void nr_ue_aperiodic_srs_scheduling(NR_UE_MAC_INST_t *mac, long resource_trigger
     if(srs_resource_set->resourceType.choice.aperiodic->slotOffset)
       slot_offset = *srs_resource_set->resourceType.choice.aperiodic->slotOffset;
 
+    if (!srs_resource_set->srs_ResourceIdList || !srs_config->srs_ResourceToAddModList)
+      continue;
     // Find the corresponding srs resource
     for(int r1 = 0; r1 < srs_resource_set->srs_ResourceIdList->list.count; r1++) {
       for (int r2 = 0; r2 < srs_config->srs_ResourceToAddModList->list.count; r2++) {
@@ -1060,12 +1078,15 @@ void nr_ue_aperiodic_srs_scheduling(NR_UE_MAC_INST_t *mac, long resource_trigger
   int scs = mac->current_UL_BWP->scs;
   const int ntn_ue_koffset = GET_NTN_UE_K_OFFSET(&mac->phy_config.config_req.ntn_config, scs);
   const int effective_slot_offset = slot_offset + ntn_ue_koffset;
-  AssertFatal(effective_slot_offset > GET_DURATION_RX_TO_TX(mac, scs),
-              "gNB triggered aperiodic SRS %d slots after the DCI, not later than the UE RX-to-TX time (%ld slots). " RX_TO_TX_HINT,
-              effective_slot_offset,
-              GET_DURATION_RX_TO_TX(mac, scs),
-              GET_DURATION_RX_TO_TX(mac, scs),
-              mac->rx2tx_capability);
+  if (effective_slot_offset <= GET_DURATION_RX_TO_TX(mac, scs)) {
+    LOG_E(NR_MAC,
+          "gNB triggered aperiodic SRS %d slots after the DCI, not later than the UE RX-to-TX time (%ld slots). " RX_TO_TX_HINT,
+          effective_slot_offset,
+          GET_DURATION_RX_TO_TX(mac, scs),
+          GET_DURATION_RX_TO_TX(mac, scs),
+          mac->rx2tx_capability);
+    return;
+  }
   int n_slots_frame = mac->frame_structure.numb_slots_frame;
   int sched_slot = (slot + effective_slot_offset) % n_slots_frame;
   if (!is_ul_slot(sched_slot, &mac->frame_structure)) {
@@ -1106,6 +1127,8 @@ static bool nr_ue_periodic_srs_scheduling(NR_UE_MAC_INST_t *mac, frame_t frame, 
 
     // Find the corresponding srs resource
     NR_SRS_Resource_t *srs_resource = NULL;
+    if (!srs_resource_set->srs_ResourceIdList || !srs_config->srs_ResourceToAddModList)
+      continue;
     for(int r1 = 0; r1 < srs_resource_set->srs_ResourceIdList->list.count; r1++) {
       for (int r2 = 0; r2 < srs_config->srs_ResourceToAddModList->list.count; r2++) {
         if ((*srs_resource_set->srs_ResourceIdList->list.array[r1] == srs_config->srs_ResourceToAddModList->list.array[r2]->srs_ResourceId) &&
@@ -1144,6 +1167,8 @@ static bool nr_ue_periodic_srs_scheduling(NR_UE_MAC_INST_t *mac, frame_t frame, 
 
 static void schedule_ta_command(fapi_nr_dl_config_request_t *dl_config, NR_UE_MAC_INST_t *mac)
 {
+  if (dl_config->number_pdus >= FAPI_NR_DL_CONFIG_LIST_NUM) // keep it for a next slot
+    return;
   NR_UL_TIME_ALIGNMENT_t *ul_time_alignment = &mac->ul_time_alignment;
   fapi_nr_ta_command_pdu *ta = &dl_config->dl_config_list[dl_config->number_pdus].ta_command_pdu;
   ta->ta_frame = ul_time_alignment->frame;
@@ -1231,8 +1256,8 @@ static uint8_t set_csirs_measurement_bitmap(NR_CSI_MeasConfig_t *csi_measconfig,
       case NR_CSI_ReportConfig__reportQuantity_PR_cri_RI_LI_PMI_CQI:
         meas_bitmap |= (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4);
         break;
-      default:
-        AssertFatal(false, "Unexpected measurement report type %d\n", report_config->reportQuantity.present);
+      default: // none, ssb-Index-RSRP: nothing to measure on the CSI-RS
+        break;
     }
   }
   return meas_bitmap;
@@ -1351,6 +1376,10 @@ static void nr_schedule_csirs_reception(NR_UE_MAC_INST_t *mac, int frame, int sl
     if(csi_res_id < 0)
       continue;
     LOG_D(MAC,"Scheduling reception of CSI-RS in frame %d slot %d\n", frame, slot);
+    if (dl_config->number_pdus >= FAPI_NR_DL_CONFIG_LIST_NUM) {
+      LOG_E(NR_MAC, "%d.%d too many DL PDUs, CSI-RS not received\n", frame, slot);
+      return;
+    }
     fapi_nr_dl_config_csirs_pdu_rel15_t *csirs_config_pdu = &dl_config->dl_config_list[dl_config->number_pdus].csirs_config_pdu.csirs_config_rel15;
     configure_csirs_pdu(csirs_config_pdu,
                         csi_measconfig,
@@ -1424,9 +1453,15 @@ static void nr_schedule_csi_for_im(NR_UE_MAC_INST_t *mac, int frame, int slot)
 
   for (int id = 0; id < csi_measconfig->csi_IM_ResourceToAddModList->list.count; id++){
     imcsi = csi_measconfig->csi_IM_ResourceToAddModList->list.array[id];
+    if (!imcsi->periodicityAndOffset || !imcsi->freqBand || !imcsi->csi_IM_ResourceElementPattern)
+      continue; // aperiodic, or incomplete
     csi_period_offset(NULL,imcsi->periodicityAndOffset,&period,&offset);
     if (!is_periodic_occasion(frame, slot, mac->frame_structure.numb_slots_frame, period, offset))
       continue;
+    if (dl_config->number_pdus >= FAPI_NR_DL_CONFIG_LIST_NUM) {
+      LOG_E(NR_MAC, "%d.%d too many DL PDUs, CSI-IM not measured\n", frame, slot);
+      return;
+    }
     fapi_nr_dl_config_csiim_pdu_rel15_t *csiim_config_pdu = &dl_config->dl_config_list[dl_config->number_pdus].csiim_config_pdu.csiim_config_rel15;
     csiim_config_pdu->bwp_size = bwp_size;
     csiim_config_pdu->bwp_start = bwp_start;
@@ -1449,7 +1484,8 @@ static void nr_schedule_csi_for_im(NR_UE_MAC_INST_t *mac, int frame, int slot)
         }
         break;
       default:
-        AssertFatal(1 == 0, "Invalid CSI-IM pattern\n");
+        LOG_E(NR_MAC, "Invalid CSI-IM pattern\n");
+        continue;
     }
     dl_config->dl_config_list[dl_config->number_pdus].pdu_type = FAPI_NR_DL_CONFIG_TYPE_CSI_IM;
     dl_config->number_pdus += 1;
@@ -1970,8 +2006,8 @@ static bool schedule_uci_on_pusch(NR_UE_MAC_INST_t *mac,
     NR_PUSCH_Config_t *pusch_Config = mac->current_UL_BWP->pusch_Config;
     NR_PUCCH_Resource_t *csi_pucch = NULL;
     nr_get_csi_measurements(mac, frame_tx, slot_tx, &csi_payload, &csi_pucch);
-    fill_pusch_uci_struct(pusch_Config, &csi_payload, pusch_pdu);
-    mux_done = true;
+    if (fill_pusch_uci_struct(pusch_Config, &csi_payload, pusch_pdu))
+      mux_done = true;
   }
 
   release_ul_config(ulcfg_pdu, false);
@@ -2336,8 +2372,8 @@ static void nr_ue_get_sdu_mac_ce_post(NR_UE_MAC_INST_t *mac,
 
     if (sched_info->regularBSR_trigger_lcid > 0) {
       nr_lcordered_info_t *lc_info = get_lc_info_from_lcid(mac, sched_info->regularBSR_trigger_lcid);
-      AssertFatal(lc_info, "Couldn't find logical channel with LCID %ld\n", sched_info->regularBSR_trigger_lcid);
-      if (lc_info->sr_id >= 0 && lc_info->sr_id < NR_MAX_SR_ID) {
+      // the logical channel may have been released since the trigger
+      if (lc_info && lc_info->sr_id >= 0 && lc_info->sr_id < NR_MAX_SR_ID) {
         LOG_D(NR_MAC, "[UE %d][SR] Gave SDU to PHY, clearing scheduling request with ID %d\n", mac->ue_id, lc_info->sr_id);
         nr_sr_info_t *sr = &sched_info->sr_info[lc_info->sr_id];
         sr->pending = false;
@@ -2548,14 +2584,16 @@ static bool fill_mac_sdu(NR_UE_MAC_INST_t *mac,
 
   // Update Buffer remain and BSR bytes after transmission
   sched_info->LCID_buffer_remain -= sdu_length;
-  LCG_bytes[sched_info->LCGID] -= sdu_length;
-  LOG_D(NR_MAC,
-        "[UE %d] Update BSR [%d.%d] LCG_bytes for LCG%ld = %d\n",
-        mac->ue_id,
-        frame,
-        slot,
-        sched_info->LCGID,
-        LCG_bytes[sched_info->LCGID]);
+  if (sched_info->LCGID < NR_MAX_NUM_LCGID) { // logicalChannelGroup is optional
+    LCG_bytes[sched_info->LCGID] -= sdu_length;
+    LOG_D(NR_MAC,
+          "[UE %d] Update BSR [%d.%d] LCG_bytes for LCG%ld = %d\n",
+          mac->ue_id,
+          frame,
+          slot,
+          sched_info->LCGID,
+          LCG_bytes[sched_info->LCGID]);
+  }
 
   // update number of bytes served from the current lcid
   lcids_bytes_tot[lc_idx] += (sdu_length + (count_same_priority_lcids > 1 ? 1 : 0) * sizeof(NR_MAC_SUBHEADER_LONG));
@@ -2781,7 +2819,14 @@ void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
         pdu->tx_request_body.fapiTxPdu = NULL;
         const bool first_msgA = !ra->Msg3_buffer; // a repeated MsgA sends the stored payload again
         if ((ra->ra_state == nrRA_WAIT_RAR || ra->ra_state == nrRA_WAIT_MSGB) && !ra->cfra) {
-          nr_get_Msg3_MsgA_PUSCH_payload(mac, ulsch_input_buffer, TBS_bytes);
+          if (!nr_get_Msg3_MsgA_PUSCH_payload(mac, ulsch_input_buffer, TBS_bytes)) {
+            // nothing to send: as if this RAR had not been received
+            nr_timer_stop(&mac->time_alignment_timer);
+            nr_rar_not_successful(mac);
+            ulcfg_pdu->pdu_type = FAPI_NR_UL_CONFIG_TYPE_DONE;
+            ulcfg_pdu++;
+            continue;
+          }
           for (int k = 0; k < TBS_bytes; k++) {
             LOG_D(NR_MAC, "(%i): 0x%x\n", k, ulsch_input_buffer[k]);
           }
@@ -2946,30 +2991,30 @@ int nr_ue_pusch_scheduler(const NR_UE_MAC_INST_t *mac,
 
     delta = get_delta_for_k2(mu);
 
-    AssertFatal((k2 + delta) > GET_DURATION_RX_TO_TX(mac, mu),
-                "gNB scheduled Msg3 %ld slots after the RAR (K2 %ld + delta %d), "
-                "not later than the UE RX-to-TX time (%ld slots). " RX_TO_TX_HINT,
-                k2 + delta,
-                k2,
-                delta,
-                GET_DURATION_RX_TO_TX(mac, mu),
-                GET_DURATION_RX_TO_TX(mac, mu),
-                mac->rx2tx_capability);
-
+    if (k2 + delta <= GET_DURATION_RX_TO_TX(mac, mu)) {
+      LOG_E(NR_MAC,
+            "gNB scheduled Msg3 %ld slots after the RAR (K2 %ld + delta %d), "
+            "not later than the UE RX-to-TX time (%ld slots). " RX_TO_TX_HINT,
+            k2 + delta,
+            k2,
+            delta,
+            GET_DURATION_RX_TO_TX(mac, mu),
+            GET_DURATION_RX_TO_TX(mac, mu),
+            mac->rx2tx_capability);
+      return -1;
+    }
 
     get_pusch_frame_slot(current_frame, current_slot, k2, delta, slots_per_frame, frame_tx, slot_tx);
   } else {
-    AssertFatal(k2 >= GET_DURATION_RX_TO_TX(mac, mu),
-                "gNB scheduled the PUSCH K2 = %ld slots after the DCI, "
-                "earlier than the UE RX-to-TX time (%ld slots). " RX_TO_TX_HINT,
-                k2,
-                GET_DURATION_RX_TO_TX(mac, mu),
-                GET_DURATION_RX_TO_TX(mac, mu),
-                mac->rx2tx_capability);
-
-
-    if (k2 < 0) { // This can happen when a false DCI is received
-      LOG_W(PHY, "%d.%d. Received k2 %ld\n", current_frame, current_slot, k2);
+    if (k2 < GET_DURATION_RX_TO_TX(mac, mu)) { // also happens with a false DCI
+      LOG_W(NR_MAC,
+            "%d.%d DCI ignored: PUSCH K2 = %ld slots after it, earlier than the UE RX-to-TX time (%ld slots). " RX_TO_TX_HINT,
+            current_frame,
+            current_slot,
+            k2,
+            GET_DURATION_RX_TO_TX(mac, mu),
+            GET_DURATION_RX_TO_TX(mac, mu),
+            mac->rx2tx_capability);
       return -1;
     }
 

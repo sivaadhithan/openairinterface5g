@@ -455,7 +455,10 @@ NR_tda_info_t get_info_from_tda_tables(default_table_type_t table_type,
     default:
      AssertFatal(1 == 0, "Invalid default time domaing allocation type\n");
   }
-  AssertFatal(k0 == 0, "Only k0 = 0 is supported\n");
+  if (k0 != 0) {
+    LOG_E(NR_MAC, "Only k0 = 0 is supported\n");
+    tda_info.valid_tda = false;
+  }
   tda_info.mapping_type = is_mapping_typeA ? typeA : typeB;
   return tda_info;
 }
@@ -2740,11 +2743,7 @@ static uint8_t compute_srs_resource_indicator_size(long *maxMIMO_Layers, NR_PUSC
       //
       // - otherwise, Lmax is given by the maximum number of layers for PUSCH supported by the UE for the serving cell
       // for non-codebook based operation.
-      int Lmax = 0;
-      if (maxMIMO_Layers != NULL)
-        Lmax = *maxMIMO_Layers;
-      else
-        AssertFatal(false, "MIMO on PUSCH not supported, maxMIMO_Layers needs to be set to 1\n");
+      const int Lmax = maxMIMO_Layers ? *maxMIMO_Layers : 1;
       int count = srs_non_codebook_nb_res(srs_config);
       int lsum = srs_binomial_sum(count, Lmax);
       if (lsum > 0)
@@ -3303,8 +3302,8 @@ uint16_t nr_dci_size(const NR_UE_DL_BWP_t *DL_BWP,
       // Antenna ports
       NR_SetupRelease_DMRS_DownlinkConfig_t *typeA = pdsch_Config ? pdsch_Config->dmrs_DownlinkForPDSCH_MappingTypeA : NULL;
       NR_SetupRelease_DMRS_DownlinkConfig_t *typeB = pdsch_Config ? pdsch_Config->dmrs_DownlinkForPDSCH_MappingTypeB : NULL;
-      AssertFatal(typeA!=NULL || typeB!=NULL, "either dmrs_typeA or typeB must be configured\n");
-      dci_pdu->antenna_ports.nbits = getAntPortBitWidth(typeA,typeB);
+      // without DMRS configuration: type 1, one symbol
+      dci_pdu->antenna_ports.nbits = typeA || typeB ? getAntPortBitWidth(typeA, typeB) : 4;
       size += dci_pdu->antenna_ports.nbits;
       LOG_D(NR_MAC,"dci_pdu->antenna_ports.nbits %d\n",dci_pdu->antenna_ports.nbits);
       // Tx Config Indication
@@ -3368,10 +3367,9 @@ int ul_ant_bits(NR_DMRS_UplinkConfig_t *NR_DMRS_UplinkConfig, long transformPrec
   if (transformPrecoder == NR_PUSCH_Config__transformPrecoder_disabled)
     return( maxl+type+1);
   else {
-    if (type==1)
-      return (maxl<<1);
-    else
-      AssertFatal(1==0,"DMRS type not valid for this choice");
+    if (type != 1)
+      LOG_E(NR_MAC, "DMRS type 2 is not valid with transform precoding\n");
+    return maxl << 1;
   }
 }
 
@@ -3445,17 +3443,23 @@ int16_t fill_dmrs_mask(const NR_PDSCH_Config_t *pdsch_Config,
   // For TypeB, ld is the duration of the scheduled PDSCH resources
   int ld = (mappingtype == typeA) ? (NrOfSymbols + startSymbol) : NrOfSymbols;
 
-  AssertFatal(ld > 1 && ld < 15,"Illegal NrOfSymbols according to Table 5.1.2.1-1 Spec 38.214 %d\n",ld);
-  AssertFatal((NrOfSymbols + startSymbol) < 15,"Illegal S+L according to Table 5.1.2.1-1 Spec 38.214 S:%d L:%d\n",startSymbol, NrOfSymbols);
+  if (ld < 2 || ld > 14 || NrOfSymbols + startSymbol > 14) {
+    LOG_E(NR_MAC, "Illegal S:%d L:%d according to Table 5.1.2.1-1 Spec 38.214\n", startSymbol, NrOfSymbols);
+    return -1;
+  }
 
   if (mappingtype == typeA) {
     // Section 7.4.1.1.2 in Spec 38.211
-    AssertFatal((l0 == 2) || (l0 == 3 && dmrs_AdditionalPosition != pdsch_dmrs_pos3),
-                "Wrong config, If dmrs_TypeA_Position POS3, ADD POS cannot be POS3\n");
     // Table 5.1.2.1-1 in Spec 38.214
-    AssertFatal(startSymbol <= l0, "Wrong config, Start symbol %d cannot be later than dmrs_TypeA_Position %d \n", startSymbol, l0);
-    // Section 7.4.1.1.2 in Spec 38.211
-    AssertFatal(l0 == 2 || (l0 == 3 && (ld != 3 && ld != 4)), "ld 3 or 4 symbols only possible with dmrs_TypeA_Position POS2 \n");
+    if (startSymbol > l0 || (l0 == 3 && (dmrs_AdditionalPosition == pdsch_dmrs_pos3 || ld == 3 || ld == 4))) {
+      LOG_E(NR_MAC,
+            "Wrong PDSCH allocation S:%d L:%d for dmrs_TypeA_Position %d, additional position %d\n",
+            startSymbol,
+            NrOfSymbols,
+            l0,
+            dmrs_AdditionalPosition);
+      return -1;
+    }
   }
 
   // number of front loaded symbols
@@ -3469,10 +3473,10 @@ int16_t fill_dmrs_mask(const NR_PDSCH_Config_t *pdsch_Config,
     l_prime = table_7_4_1_1_2_4_pdsch_dmrs_positions_l[row][column];
     l0_shift = 1 << l0 | 1 << (l0 + 1);
   }
-  AssertFatal(l_prime >= 0,
-              "ERROR in configuration. Check Time Domain allocation of this Grant. l_prime < 1. row:%d, column:%d\n",
-              row,
-              column);
+  if (l_prime < 0) {
+    LOG_E(NR_MAC, "No PDSCH DMRS position for this time domain allocation: row:%d, column:%d\n", row, column);
+    return -1;
+  }
 
   l_prime = (mappingtype == typeA) ? (l_prime | l0_shift) : (l_prime << startSymbol);
   LOG_D(NR_MAC,
@@ -3552,7 +3556,7 @@ bool set_dl_ptrs_values(NR_PTRS_DownlinkConfig_t *ptrs_config,
     return valid;
   }
   /* Check for Frequency Density values */
-  if(ptrs_config->frequencyDensity->list.count < 2) {
+  if (!ptrs_config->frequencyDensity || ptrs_config->frequencyDensity->list.count < 2) {
     /* Default value for K_PTRS = 2 as defined in T 38.214 5.1.6.3 */
     *K_ptrs = 2;
   }
@@ -3562,7 +3566,7 @@ bool set_dl_ptrs_values(NR_PTRS_DownlinkConfig_t *ptrs_config,
                          rbSize);
   }
   /* Check for time Density values */
-  if(ptrs_config->timeDensity->list.count < 3) {
+  if (!ptrs_config->timeDensity || ptrs_config->timeDensity->list.count < 3) {
     /* Default value for L_PTRS = 1 as defined in T 38.214 5.1.6.3 */
        *L_ptrs = 1;
   }
@@ -4472,7 +4476,7 @@ bool set_ul_ptrs_values(NR_PTRS_UplinkConfig_t *ul_ptrs_config,
     return valid;
   }
   /* Check for Frequency Density values */
-  if(ul_ptrs_config->transformPrecoderDisabled->frequencyDensity->list.count < 2) {
+  if (!ul_ptrs_config->transformPrecoderDisabled->frequencyDensity || ul_ptrs_config->transformPrecoderDisabled->frequencyDensity->list.count < 2) {
     /* Default value for K_PTRS = 2 as defined in T 38.214 6.2.3 */
     *K_ptrs = 2;
   }
@@ -4482,7 +4486,7 @@ bool set_ul_ptrs_values(NR_PTRS_UplinkConfig_t *ul_ptrs_config,
                          rbSize);
   }
   /* Check for time Density values */
-  if(ul_ptrs_config->transformPrecoderDisabled->timeDensity->list.count < 3) {
+  if (!ul_ptrs_config->transformPrecoderDisabled->timeDensity || ul_ptrs_config->transformPrecoderDisabled->timeDensity->list.count < 3) {
     *L_ptrs = 0;
   }
   else {
@@ -5013,7 +5017,7 @@ static void compute_cqi_bitlen(const NR_CSI_ReportConfig_t *csi_reportconfig, ui
     LOG_E(NR_MAC, "Only type1 single panel codebook configuration is supported\n");
 
   struct NR_CSI_ReportConfig__reportFreqConfiguration *freq_config = csi_reportconfig->reportFreqConfiguration;
-  if (!freq_config
+  if (!freq_config || !freq_config->cqi_FormatIndicator
       || *freq_config->cqi_FormatIndicator != NR_CSI_ReportConfig__reportFreqConfiguration__cqi_FormatIndicator_widebandCQI) {
     LOG_E(NR_MAC, "Only wide-band CQI reporting is supported\n");
     return;
@@ -5037,43 +5041,83 @@ static void compute_cqi_bitlen(const NR_CSI_ReportConfig_t *csi_reportconfig, ui
   }
 }
 
+// Resources measured for a report, false if its configuration is not supported
+static bool set_report_resources(const NR_CSI_MeasConfig_t *csi_MeasConfig,
+                                 const NR_CSI_ReportConfig_t *csi_reportconfig,
+                                 nr_csi_report_t *csi_report)
+{
+  const NR_CSI_ResourceConfig_t *res = NULL;
+  for (int i = 0; csi_MeasConfig->csi_ResourceConfigToAddModList && i < csi_MeasConfig->csi_ResourceConfigToAddModList->list.count; i++)
+    if (csi_MeasConfig->csi_ResourceConfigToAddModList->list.array[i]->csi_ResourceConfigId
+        == csi_reportconfig->resourcesForChannelMeasurement)
+      res = csi_MeasConfig->csi_ResourceConfigToAddModList->list.array[i];
+  if (!res || res->csi_RS_ResourceSetList.present != NR_CSI_ResourceConfig__csi_RS_ResourceSetList_PR_nzp_CSI_RS_SSB)
+    return false;
+  const struct NR_CSI_ResourceConfig__csi_RS_ResourceSetList__nzp_CSI_RS_SSB *sets =
+      res->csi_RS_ResourceSetList.choice.nzp_CSI_RS_SSB;
+
+  // only one resource set, see csi-RS-ResourceSetList in 38.331
+  if (csi_report->reportQuantity_type == NR_CSI_ReportConfig__reportQuantity_PR_ssb_Index_RSRP
+      || csi_report->reportQuantity_type_r16 == NR_CSI_ReportConfig__ext2__reportQuantity_r16_PR_ssb_Index_SINR_r16) {
+    if (!sets->csi_SSB_ResourceSetList || !csi_MeasConfig->csi_SSB_ResourceSetToAddModList)
+      return false;
+    for (int i = 0; i < csi_MeasConfig->csi_SSB_ResourceSetToAddModList->list.count; i++) {
+      NR_CSI_SSB_ResourceSet_t *set = csi_MeasConfig->csi_SSB_ResourceSetToAddModList->list.array[i];
+      if (set->csi_SSB_ResourceSetId == *sets->csi_SSB_ResourceSetList->list.array[0]) {
+        csi_report->nb_resources = set->csi_SSB_ResourceList.list.count;
+        csi_report->SSB_Index_list = set->csi_SSB_ResourceList.list.array;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (res->resourceType != NR_CSI_ResourceConfig__resourceType_periodic || !sets->nzp_CSI_RS_ResourceSetList
+      || !csi_MeasConfig->nzp_CSI_RS_ResourceSetToAddModList)
+    return false;
+  for (int i = 0; i < csi_MeasConfig->nzp_CSI_RS_ResourceSetToAddModList->list.count; i++) {
+    NR_NZP_CSI_RS_ResourceSet_t *set = csi_MeasConfig->nzp_CSI_RS_ResourceSetToAddModList->list.array[i];
+    if (set->nzp_CSI_ResourceSetId == *sets->nzp_CSI_RS_ResourceSetList->list.array[0]) {
+      csi_report->nb_resources = set->nzp_CSI_RS_Resources.list.count;
+      csi_report->CSI_Index_list = set->nzp_CSI_RS_Resources.list.array;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool is_codebook_supported(const NR_CodebookConfig_t *codebook)
+{
+  return !codebook
+         || (codebook->codebookType.present == NR_CodebookConfig__codebookType_PR_type1
+             && codebook->codebookType.choice.type1->subType.present
+                    == NR_CodebookConfig__codebookType__type1__subType_PR_typeI_SinglePanel);
+}
+
+static void ignore_csi_report(nr_csi_report_t *csi_report)
+{
+  LOG_E(NR_MAC, "Configuration of CSI report %ld not supported, report ignored\n", csi_report->reportConfigId);
+  csi_report->periodicity = 0;
+  csi_report->nb_resources = 0;
+  csi_report->reportQuantity_type = NR_CSI_ReportConfig__reportQuantity_PR_none;
+  csi_report->reportQuantity_type_r16 = NR_CSI_ReportConfig__ext2__reportQuantity_r16_PR_NOTHING;
+  csi_report->csi_meas_bitlen = (CSI_Meas_bitlen_t){0};
+}
+
 //!TODO : same function can be written to handle csi_resources
 void compute_csi_bitlen(const NR_CSI_MeasConfig_t *csi_MeasConfig, nr_csi_report_t *csi_report_template)
 {
-  uint8_t csi_report_id = 0;
-  uint8_t nb_resources = 0;
-  NR_CSI_ReportConfig__reportQuantity_PR reportQuantity_type;
-  NR_CSI_ResourceConfigId_t csi_ResourceConfigId;
-  NR_CSI_ResourceConfig_t *csi_resourceconfig;
-
   if (!csi_MeasConfig->csi_ReportConfigToAddModList) {
     LOG_E(NR_MAC, "csi_ReportConfigToAddModList is NULL, not expected\n");
     return;
   }
   // for each CSI measurement report configuration (list of CSI-ReportConfig)
   LOG_D(NR_MAC,"Searching %d csi_reports\n",csi_MeasConfig->csi_ReportConfigToAddModList->list.count);
-  for (csi_report_id = 0; csi_report_id < csi_MeasConfig->csi_ReportConfigToAddModList->list.count; csi_report_id++) {
+  for (int csi_report_id = 0; csi_report_id < csi_MeasConfig->csi_ReportConfigToAddModList->list.count; csi_report_id++) {
     NR_CSI_ReportConfig_t *csi_reportconfig = csi_MeasConfig->csi_ReportConfigToAddModList->list.array[csi_report_id];
     // MAC structure for CSI measurement reports (per UE and per report)
     nr_csi_report_t *csi_report = &csi_report_template[csi_report_id];
-    // csi-ResourceConfigId of a CSI-ResourceConfig included in the configuration
-    // (either CSI-RS or SSB)
-    csi_ResourceConfigId = csi_reportconfig->resourcesForChannelMeasurement;
-    // looking for CSI-ResourceConfig
-    int found_resource = 0;
-    int csi_resourceidx = 0;
-    while (found_resource == 0 && csi_resourceidx < csi_MeasConfig->csi_ResourceConfigToAddModList->list.count) {
-      csi_resourceconfig = csi_MeasConfig->csi_ResourceConfigToAddModList->list.array[csi_resourceidx];
-      if (csi_resourceconfig->csi_ResourceConfigId == csi_ResourceConfigId)
-        found_resource = 1;
-      csi_resourceidx++;
-    }
-    AssertFatal(found_resource==1,"Not able to found any CSI-ResourceConfig with csi-ResourceConfigId %ld\n",
-                csi_ResourceConfigId);
-
-    long resourceType = csi_resourceconfig->resourceType;
-
-    reportQuantity_type = csi_reportconfig->reportQuantity.present;
+    const NR_CSI_ReportConfig__reportQuantity_PR reportQuantity_type = csi_reportconfig->reportQuantity.present;
     csi_report->reportQuantity_type = reportQuantity_type;
     // set by the compute_*_bitlen() of the report quantity
     csi_report->csi_meas_bitlen = (CSI_Meas_bitlen_t){0};
@@ -5097,37 +5141,16 @@ void compute_csi_bitlen(const NR_CSI_MeasConfig_t *csi_MeasConfig, nr_csi_report
       csi_report->reportQuantity_type_r16 = csi_reportconfig->ext2->reportQuantity_r16->present;
 
     // setting the CSI or SSB index list
-    if (NR_CSI_ReportConfig__reportQuantity_PR_ssb_Index_RSRP == csi_report->reportQuantity_type
-        || NR_CSI_ReportConfig__ext2__reportQuantity_r16_PR_ssb_Index_SINR_r16 == csi_report->reportQuantity_type_r16) {
-      for (int csi_idx = 0; csi_idx < csi_MeasConfig->csi_SSB_ResourceSetToAddModList->list.count; csi_idx++) {
-        if (csi_MeasConfig->csi_SSB_ResourceSetToAddModList->list.array[csi_idx]->csi_SSB_ResourceSetId ==
-            *(csi_resourceconfig->csi_RS_ResourceSetList.choice.nzp_CSI_RS_SSB->csi_SSB_ResourceSetList->list.array[0])){
-          //We can configure only one SSB resource set from spec 38.331 IE CSI-ResourceConfig
-          nb_resources = csi_MeasConfig->csi_SSB_ResourceSetToAddModList->list.array[csi_idx]->csi_SSB_ResourceList.list.count;
-          csi_report->SSB_Index_list = csi_MeasConfig->csi_SSB_ResourceSetToAddModList->list.array[csi_idx]->csi_SSB_ResourceList.list.array;
-          csi_report->CSI_Index_list = NULL;
-          break;
-        }
-      }
-    } else {
-      if (resourceType == NR_CSI_ResourceConfig__resourceType_periodic) {
-        AssertFatal(csi_MeasConfig->nzp_CSI_RS_ResourceSetToAddModList != NULL,
-                    "Wrong settings! Report quantity requires CSI-RS but csi_MeasConfig->nzp_CSI_RS_ResourceSetToAddModList is NULL\n");
-        for (int csi_idx = 0; csi_idx < csi_MeasConfig->nzp_CSI_RS_ResourceSetToAddModList->list.count; csi_idx++) {
-          if (csi_MeasConfig->nzp_CSI_RS_ResourceSetToAddModList->list.array[csi_idx]->nzp_CSI_ResourceSetId ==
-              *(csi_resourceconfig->csi_RS_ResourceSetList.choice.nzp_CSI_RS_SSB->nzp_CSI_RS_ResourceSetList->list.array[0])) {
-            //For periodic and semi-persistent CSI Resource Settings, the number of CSI-RS Resource Sets configured is limited to S=1 for spec 38.212
-            nb_resources = csi_MeasConfig->nzp_CSI_RS_ResourceSetToAddModList->list.array[csi_idx]->nzp_CSI_RS_Resources.list.count;
-            csi_report->CSI_Index_list = csi_MeasConfig->nzp_CSI_RS_ResourceSetToAddModList->list.array[csi_idx]->nzp_CSI_RS_Resources.list.array;
-            csi_report->SSB_Index_list = NULL;
-            break;
-          }
-        }
-      }
-      else AssertFatal(1==0,"Only periodic resource configuration currently supported\n");
+    csi_report->nb_resources = 0;
+    csi_report->SSB_Index_list = NULL;
+    csi_report->CSI_Index_list = NULL;
+    if (!set_report_resources(csi_MeasConfig, csi_reportconfig, csi_report)
+        || !is_codebook_supported(csi_reportconfig->codebookConfig)) {
+      ignore_csi_report(csi_report);
+      continue;
     }
-    LOG_D(NR_MAC,"nb_resources %d\n",nb_resources);
-    csi_report->nb_resources = nb_resources;
+    const int nb_resources = csi_report->nb_resources;
+    LOG_D(NR_MAC, "nb_resources %d\n", nb_resources);
     // computation of bit length depending on the report type
     if (csi_report->reportQuantity_type_r16 != NR_CSI_ReportConfig__ext2__reportQuantity_r16_PR_NOTHING) {
       switch (csi_report->reportQuantity_type_r16) {
@@ -5138,7 +5161,8 @@ void compute_csi_bitlen(const NR_CSI_MeasConfig_t *csi_MeasConfig, nr_csi_report
           compute_rsrp_or_sinr_bitlen(csi_reportconfig, nb_resources, csi_report, false);
           break;
         default:
-          AssertFatal(1 == 0, "Not yet supported CSI report quantity type");
+          ignore_csi_report(csi_report);
+          break;
       }
     } else {
       switch (reportQuantity_type) {
@@ -5167,7 +5191,8 @@ void compute_csi_bitlen(const NR_CSI_MeasConfig_t *csi_MeasConfig, nr_csi_report
           compute_pmi_bitlen(csi_reportconfig, csi_report->csi_meas_bitlen.ri_restriction, csi_report);
           break;
         default:
-          AssertFatal(1 == 0, "Not yet supported CSI report quantity type");
+          ignore_csi_report(csi_report);
+          break;
       }
     }
   }
@@ -5392,8 +5417,10 @@ static NR_BetaOffsets_t *get_beta_offset_config(const NR_UCI_OnPUSCH_t *uci_conf
 {
   if (!uci_config->betaOffsets)
     return NULL;
-  AssertFatal(uci_config->betaOffsets->present == NR_UCI_OnPUSCH__betaOffsets_PR_semiStatic,
-              "Only semistatic beta for UCI on PUSCH supported\n");
+  if (uci_config->betaOffsets->present != NR_UCI_OnPUSCH__betaOffsets_PR_semiStatic) {
+    LOG_E(NR_MAC, "Only semistatic beta for UCI on PUSCH supported\n");
+    return NULL;
+  }
   return uci_config->betaOffsets->choice.semiStatic;
 }
 

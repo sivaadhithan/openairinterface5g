@@ -144,7 +144,9 @@ int get_rnti_type(const NR_UE_MAC_INST_t *mac, const uint16_t rnti)
   } else if (rnti == 0xFFFF) {
     rnti_type = TYPE_SI_RNTI_;
   } else {
-    AssertFatal(1 == 0, "Not identified/handled rnti %d \n", rnti);
+    // e.g. TC-RNTI: the contention resolution timer may expire between the PDCCH and its DCI indication
+    LOG_W(NR_MAC, "Not identified/handled rnti %04x\n", rnti);
+    return NR_UE_RNTI_NONE;
   }
   LOG_D(MAC, "Returning rnti_type %s \n", rnti_types(rnti_type));
   return rnti_type;
@@ -215,11 +217,12 @@ static void configure_ratematching_csi(fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsc
     return;
 
   if (pdsch_config && pdsch_config->zp_CSI_RS_ResourceToAddModList) {
-    bool found = false;
+    // only the periodic ZP resource set is implemented
     const NR_SetupRelease_ZP_CSI_RS_ResourceSet_t *zp_set = pdsch_config->p_ZP_CSI_RS_ResourceSet;
-    AssertFatal(zp_set && zp_set->choice.setup, "Only periodic ZP resource set is implemented\n");
-    const NR_ZP_CSI_RS_Resource_t *zp_res = NULL;
-    for (int j = 0; j < zp_set->choice.setup->zp_CSI_RS_ResourceIdList.list.count; j++) {
+    const bool has_set = zp_set && zp_set->present == NR_SetupRelease_ZP_CSI_RS_ResourceSet_PR_setup;
+    for (int j = 0; has_set && j < zp_set->choice.setup->zp_CSI_RS_ResourceIdList.list.count; j++) {
+      bool found = false;
+      const NR_ZP_CSI_RS_Resource_t *zp_res = NULL;
       for (int i = 0; i < pdsch_config->zp_CSI_RS_ResourceToAddModList->list.count; i++) {
         zp_res = pdsch_config->zp_CSI_RS_ResourceToAddModList->list.array[i];
         NR_ZP_CSI_RS_ResourceId_t id = zp_res->zp_CSI_RS_ResourceId;
@@ -228,13 +231,16 @@ static void configure_ratematching_csi(fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsc
           break;
         }
       }
-      AssertFatal(found, "Couldn't find periodic ZP resouce in set\n");
-      AssertFatal(zp_res->periodicityAndOffset, "periodicityAndOffset cannot be null for periodic ZP resource\n");
+      if (!found || !zp_res->periodicityAndOffset)
+        continue;
       int period, offset;
       csi_period_offset(NULL, zp_res->periodicityAndOffset, &period, &offset);
       if (!is_periodic_occasion(frame, slot, slots_per_frame, period, offset))
         continue;
-      AssertFatal(dlsch_pdu->numCsiRsForRateMatching < NFAPI_MAX_NUM_CSI_RATEMATCH, "csiRsForRateMatching out of bounds\n");
+      if (dlsch_pdu->numCsiRsForRateMatching >= NFAPI_MAX_NUM_CSI_RATEMATCH) {
+        LOG_E(NR_MAC, "%d.%d too many CSI-RS for the rate matching of the PDSCH\n", frame, slot);
+        return;
+      }
       fapi_nr_dl_config_csirs_pdu_rel15_t *csi_pdu = &dlsch_pdu->csiRsForRateMatching[dlsch_pdu->numCsiRsForRateMatching];
       csi_pdu->csi_type = 2; // ZP-CSI
       csi_pdu->subcarrier_spacing = mu;
@@ -252,7 +258,10 @@ static void configure_ratematching_csi(fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsc
         csi_period_offset(NULL, nzp_res->periodicityAndOffset, &period, &offset);
         if (!is_periodic_occasion(frame, slot, slots_per_frame, period, offset))
           continue;
-        AssertFatal(dlsch_pdu->numCsiRsForRateMatching < NFAPI_MAX_NUM_CSI_RATEMATCH, "csiRsForRateMatching out of bounds\n");
+        if (dlsch_pdu->numCsiRsForRateMatching >= NFAPI_MAX_NUM_CSI_RATEMATCH) {
+          LOG_E(NR_MAC, "%d.%d too many CSI-RS for the rate matching of the PDSCH\n", frame, slot);
+          return;
+        }
         fapi_nr_dl_config_csirs_pdu_rel15_t *csi_pdu = &dlsch_pdu->csiRsForRateMatching[dlsch_pdu->numCsiRsForRateMatching];
         csi_pdu->csi_type = 1; // NZP CSI-RS
         csi_pdu->subcarrier_spacing = mu;
@@ -381,9 +390,14 @@ int8_t nr_ue_process_dci_freq_dom_resource_assignment(nfapi_nr_ue_pusch_pdu_t *p
         int last_RBG = tmp ? tmp : P;
         writeBit(rb_bitmap, currentBit, last_bit_rbg, last_RBG);
       }
-    } else if (pdsch_Config && pdsch_Config->resourceAllocation == NR_PDSCH_Config__resourceAllocation_dynamicSwitch)
-      AssertFatal(false, "DLSCH dynamic switch allocation not yet supported\n");
-    else {
+      if (frequency_domain_assignment.val == 0) {
+        LOG_W(NR_MAC, "Frequency domain assignment without any RBG. Possibly due to false DCI. Ignoring DCI!\n");
+        return -1;
+      }
+    } else if (pdsch_Config && pdsch_Config->resourceAllocation == NR_PDSCH_Config__resourceAllocation_dynamicSwitch) {
+      LOG_E(NR_MAC, "DLSCH dynamic switch allocation not yet supported\n");
+      return -1;
+    } else {
       // TS 38.214 subclause 5.1.2.2.2 Downlink resource allocation type 1
       dlsch_config_pdu->resource_alloc = 1;
       int riv = frequency_domain_assignment.val;
@@ -629,10 +643,15 @@ static int nr_ue_process_dci_ul_01(NR_UE_MAC_INST_t *mac,
   if (dci->csi_request.nbits > 0 && dci->csi_request.val > 0
       && !nr_ue_aperiodic_csi_reporting(mac, dci->csi_request, dci->time_domain_assignment.val, &csi_K2, &csi_report))
     return -1;
+  if (csi_report.p1_bits == 0 && dci->ulsch_indicator == 0) {
+    LOG_E(NR_MAC, "%d.%d UL grant without UL-SCH nor CSI, ignored\n", frame, slot);
+    return -1;
+  }
 
   /* SRS_REQUEST */
-  AssertFatal(dci->srs_request.nbits == 2, "If SUL is supported in the cell, there is an additional bit in SRS request field\n");
-  if (dci->srs_request.val > 0)
+  if (dci->srs_request.nbits != 2) // an additional bit with SUL
+    LOG_E(NR_MAC, "SRS request ignored: field of %d bits, SUL is not supported\n", dci->srs_request.nbits);
+  else if (dci->srs_request.val > 0)
     nr_ue_aperiodic_srs_scheduling(mac, dci->srs_request.val, frame, slot);
 
   // Schedule PUSCH
@@ -935,6 +954,10 @@ static int nr_ue_process_dci_dl_10(NR_UE_MAC_INST_t *mac,
    */
 
   fapi_nr_dl_config_request_t *dl_config = get_dl_config_request(mac, slot);
+  if (dl_config->number_pdus >= FAPI_NR_DL_CONFIG_LIST_NUM) {
+    LOG_E(NR_MAC, "%d.%d too many DL PDUs, DCI ignored\n", frame, slot);
+    return -1;
+  }
   fapi_nr_dl_config_request_pdu_t *dl_conf_req = &dl_config->dl_config_list[dl_config->number_pdus];
   dl_conf_req->dlsch_config_pdu.rnti = dci_ind->rnti;
 
@@ -942,7 +965,9 @@ static int nr_ue_process_dci_dl_10(NR_UE_MAC_INST_t *mac,
 
   dlsch_pdu->pduBitmap = 0;
   NR_UE_DL_BWP_t *current_DL_BWP = mac->current_DL_BWP;
-  nr_rnti_type_t rnti_type = get_rnti_type(mac, dci_ind->rnti);
+  const int rnti_type = get_rnti_type(mac, dci_ind->rnti);
+  if (rnti_type == NR_UE_RNTI_NONE)
+    return -1;
   // SIB1 is the only SI-RNTI PDSCH received while SIB1 acquisition is pending. The pending
   // acquisition must not change the other PDSCHs: it lasts after a handover when the target
   // SIB1 is not decodable, and the RAR of the next random access would be lost.
@@ -1082,13 +1107,16 @@ static int nr_ue_process_dci_dl_10(NR_UE_MAC_INST_t *mac,
     dlsch_pdu->dlDataScramblingId = mac->physCellId;
 
   /* dmrs symbol positions*/
-  dlsch_pdu->dlDmrsSymbPos = fill_dmrs_mask(pdsch_config,
-                                            NR_DL_DCI_FORMAT_1_0,
-                                            mac->dmrs_TypeA_Position,
-                                            dlsch_pdu->number_symbols,
-                                            dlsch_pdu->start_symbol,
-                                            tda_info.mapping_type,
-                                            1);
+  const int dmrs_mask = fill_dmrs_mask(pdsch_config,
+                                       NR_DL_DCI_FORMAT_1_0,
+                                       mac->dmrs_TypeA_Position,
+                                       dlsch_pdu->number_symbols,
+                                       dlsch_pdu->start_symbol,
+                                       tda_info.mapping_type,
+                                       1);
+  if (dmrs_mask < 0)
+    return -1;
+  dlsch_pdu->dlDmrsSymbPos = dmrs_mask;
 
   dlsch_pdu->dmrsConfigType = (dl_dmrs_config != NULL) ? (dl_dmrs_config->dmrs_Type == NULL ? 0 : 1) : 0;
 
@@ -1344,6 +1372,10 @@ static int nr_ue_process_dci_dl_11(NR_UE_MAC_INST_t *mac,
   NR_UE_DL_BWP_t *current_DL_BWP = mac->current_DL_BWP;
   NR_PDSCH_Config_t *pdsch_Config = current_DL_BWP->pdsch_Config;
   fapi_nr_dl_config_request_t *dl_config = get_dl_config_request(mac, slot);
+  if (dl_config->number_pdus >= FAPI_NR_DL_CONFIG_LIST_NUM) {
+    LOG_E(NR_MAC, "%d.%d too many DL PDUs, DCI ignored\n", frame, slot);
+    return -1;
+  }
   fapi_nr_dl_config_request_pdu_t *dl_conf_req = &dl_config->dl_config_list[dl_config->number_pdus];
 
   dl_conf_req->dlsch_config_pdu.rnti = dci_ind->rnti;
@@ -1354,7 +1386,9 @@ static int nr_ue_process_dci_dl_11(NR_UE_MAC_INST_t *mac,
   dlsch_pdu->BWPStart = current_DL_BWP->BWPStart;
   dlsch_pdu->SubcarrierSpacing = current_DL_BWP->scs;
 
-  nr_rnti_type_t rnti_type = get_rnti_type(mac, dci_ind->rnti);
+  const int rnti_type = get_rnti_type(mac, dci_ind->rnti);
+  if (rnti_type == NR_UE_RNTI_NONE)
+    return -1;
   dlsch_pdu->numCsiRsForRateMatching = 0;
   int slots_frame = mac->frame_structure.numb_slots_frame;
   configure_ratematching_csi(dlsch_pdu,
@@ -1405,7 +1439,10 @@ static int nr_ue_process_dci_dl_11(NR_UE_MAC_INST_t *mac,
 
   mappingType_t type = tda_info.mapping_type;
   NR_DMRS_DownlinkConfig_t *dl_dmrs_config = NULL;
-  if (pdsch_Config) {
+  if (!pdsch_Config) {
+    LOG_E(NR_MAC, "DCI 1_1 without PDSCH configuration, ignoring it\n");
+    return -1;
+  } else {
     if (type == typeA) {
       if (!pdsch_Config->dmrs_DownlinkForPDSCH_MappingTypeA) {
         LOG_E(MAC, "Invalid PDSCH DMRS configuration, expected typeA but not configured\n");
@@ -1471,6 +1508,10 @@ static int nr_ue_process_dci_dl_11(NR_UE_MAC_INST_t *mac,
   // Sanity check for pucch_resource_indicator value received to check for false DCI.
   bool valid = false;
   NR_PUCCH_Config_t *pucch_Config = mac->current_UL_BWP->pucch_Config;
+  if (!pucch_Config || !pucch_Config->resourceSetToAddModList || !pucch_Config->dl_DataToUL_ACK) {
+    LOG_E(NR_MAC, "DCI 1_1 without PUCCH resources for the HARQ feedback, ignoring it\n");
+    return -1;
+  }
   int pucch_res_set_cnt = pucch_Config->resourceSetToAddModList->list.count;
   for (int id = 0; id < pucch_res_set_cnt; id++) {
     if (dci->pucch_resource_indicator < pucch_Config->resourceSetToAddModList->list.array[id]->resourceList.list.count) {
@@ -1549,13 +1590,16 @@ static int nr_ue_process_dci_dl_11(NR_UE_MAC_INST_t *mac,
   int nb_re_dmrs = ((dmrs_type == NULL) ? 6 : 4) * dlsch_pdu->n_dmrs_cdm_groups;
 
   /* dmrs symbol positions*/
-  dlsch_pdu->dlDmrsSymbPos = fill_dmrs_mask(pdsch_Config,
-                                            NR_DL_DCI_FORMAT_1_1,
-                                            mac->dmrs_TypeA_Position,
-                                            dlsch_pdu->number_symbols,
-                                            dlsch_pdu->start_symbol,
-                                            tda_info.mapping_type,
-                                            dlsch_pdu->n_front_load_symb);
+  const int dmrs_mask = fill_dmrs_mask(pdsch_Config,
+                                       NR_DL_DCI_FORMAT_1_1,
+                                       mac->dmrs_TypeA_Position,
+                                       dlsch_pdu->number_symbols,
+                                       dlsch_pdu->start_symbol,
+                                       tda_info.mapping_type,
+                                       dlsch_pdu->n_front_load_symb);
+  if (dmrs_mask < 0)
+    return -1;
+  dlsch_pdu->dlDmrsSymbPos = dmrs_mask;
 
   dlsch_pdu->mcs_table = get_dlsch_mcs_table(NR_DL_DCI_FORMAT_1_1,
                                              rnti_type,
@@ -1927,6 +1971,10 @@ int nr_ue_configure_pucch(NR_UE_MAC_INST_t *mac,
         }
         break;
       case NR_PUCCH_Resource__format_PR_format2 :
+        if (!pucch_Config->format2 || !pucch_Config->format2->choice.setup->maxCodeRate) {
+          LOG_E(NR_MAC, "PUCCH format 2 without maxCodeRate, not sent\n");
+          return -1;
+        }
         pucch_pdu->format_type = 2;
         pucch_pdu->n_bit = n_uci;
         pucch_pdu->nr_of_symbols = pucchres->format.choice.format2->nrofSymbols;
@@ -1968,6 +2016,10 @@ int nr_ue_configure_pucch(NR_UE_MAC_INST_t *mac,
                              | (pucch->sr_payload << pucch->n_harq) | pucch->ack_payload;
         break;
       case NR_PUCCH_Resource__format_PR_format3 :
+        if (!pucch_Config->format3 || !pucch_Config->format3->choice.setup->maxCodeRate) {
+          LOG_E(NR_MAC, "PUCCH format 3 without maxCodeRate, not sent\n");
+          return -1;
+        }
         pucch_pdu->format_type = 3;
         pucch_pdu->n_bit = n_uci;
         pucch_pdu->nr_of_symbols = pucchres->format.choice.format3->nrofSymbols;
@@ -2149,13 +2201,13 @@ static bool check_mux_acknack_csi(NR_PUCCH_Resource_t *csi_res, NR_PUCCH_Config_
   bool ret;
   switch (csi_res->format.present) {
     case NR_PUCCH_Resource__format_PR_format2:
-      ret = pucch_Config->format2->choice.setup->simultaneousHARQ_ACK_CSI ? true : false;
+      ret = pucch_Config->format2 && pucch_Config->format2->choice.setup->simultaneousHARQ_ACK_CSI;
       break;
     case NR_PUCCH_Resource__format_PR_format3:
-      ret = pucch_Config->format3->choice.setup->simultaneousHARQ_ACK_CSI ? true : false;
+      ret = pucch_Config->format3 && pucch_Config->format3->choice.setup->simultaneousHARQ_ACK_CSI;
       break;
     case NR_PUCCH_Resource__format_PR_format4:
-      ret = pucch_Config->format4->choice.setup->simultaneousHARQ_ACK_CSI ? true : false;
+      ret = pucch_Config->format4 && pucch_Config->format4->choice.setup->simultaneousHARQ_ACK_CSI;
       break;
     default:
       AssertFatal(false, "Invalid PUCCH format for CSI\n");
@@ -2344,11 +2396,19 @@ static void merge_harq_with_csi(PUCCH_sched_t *res,
       from resource set id >= 1. As per 38.213 9.5.2. */
       int o_uci = harq_sch->n_harq + harq_sch->csi_payload.p1_bits + harq_sch->csi_payload.p2_bits;
       int res_set_id = find_pucch_resource_set(pucch_Config, o_uci);
-      AssertFatal(res_set_id > 0, "Resource set id can't be 0 when multiplexing CSI and HARQ ACK and/or SR\n");
-      const NR_PUCCH_ResourceSet_t *res_set = pucch_Config->resourceSetToAddModList->list.array[res_set_id];
-      DevAssert(harq_sch->harq_ack_pucch_res_ind >= 0);
-      long res_id = *res_set->resourceList.list.array[harq_sch->harq_ack_pucch_res_ind];
-      harq_sch->pucch_resource = find_pucch_resource_from_list(pucch_Config->resourceToAddModList, res_id);
+      const int res_ind = harq_sch->harq_ack_pucch_res_ind;
+      NR_PUCCH_Resource_t *resource = NULL;
+      if (res_set_id > 0 && res_set_id < pucch_Config->resourceSetToAddModList->list.count) {
+        const NR_PUCCH_ResourceSet_t *res_set = pucch_Config->resourceSetToAddModList->list.array[res_set_id];
+        if (res_ind >= 0 && res_ind < res_set->resourceList.list.count)
+          resource = find_pucch_resource_from_list(pucch_Config->resourceToAddModList, *res_set->resourceList.list.array[res_ind]);
+      }
+      if (resource) {
+        harq_sch->pucch_resource = resource;
+      } else {
+        LOG_E(NR_MAC, "No PUCCH resource %d in set %d for HARQ-ACK and CSI, CSI dropped\n", res_ind, res_set_id);
+        harq_sch->csi_payload = (nfapi_nr_ue_csi_payload_t){0};
+      }
     }
 
     keep(res, i, harq_sch);
@@ -2742,14 +2802,22 @@ bool get_downlink_ack(NR_UE_MAC_INST_t *mac, frame_t frame, int slot, PUCCH_sche
   } else {
     int resource_set_id = find_pucch_resource_set(pucch_Config, O_ACK);
     int n_list = pucch_Config->resourceSetToAddModList->list.count;
-    AssertFatal(resource_set_id < n_list, "Invalid PUCCH resource set id %d\n", resource_set_id);
-    n_list = pucch_Config->resourceSetToAddModList->list.array[resource_set_id]->resourceList.list.count;
-    AssertFatal(res_ind < n_list, "Invalid PUCCH resource id %d\n", res_ind);
+    // the resource indicator was checked when the DCI was received, but not in the set of this number of bits
+    if (resource_set_id < n_list)
+      n_list = pucch_Config->resourceSetToAddModList->list.array[resource_set_id]->resourceList.list.count;
+    else
+      n_list = 0;
+    if (res_ind < 0 || res_ind >= n_list) {
+      LOG_E(NR_MAC, "%d.%d no PUCCH resource %d in set %d, HARQ-ACK not sent\n", frame, slot, res_ind, resource_set_id);
+      return false;
+    }
     long *acknack_resource_id =
         pucch_Config->resourceSetToAddModList->list.array[resource_set_id]->resourceList.list.array[res_ind];
-    AssertFatal(acknack_resource_id != NULL, "Couldn't find PUCCH Resource ID in ResourceSet\n");
     NR_PUCCH_Resource_t *acknack_resource = find_pucch_resource_from_list(pucch_Config->resourceToAddModList, *acknack_resource_id);
-    AssertFatal(acknack_resource != NULL, "Couldn't find PUCCH Resource ID for ACK/NACK in PUCCH resource list\n");
+    if (!acknack_resource) {
+      LOG_E(NR_MAC, "%d.%d PUCCH resource %ld not configured, HARQ-ACK not sent\n", frame, slot, *acknack_resource_id);
+      return false;
+    }
     pucch->pucch_resource = acknack_resource;
     LOG_D(MAC, "frame %d slot %d pucch acknack payload %d\n", frame, slot, o_ACK);
   }
@@ -2840,7 +2908,14 @@ bool trigger_periodic_scheduling_request(NR_UE_MAC_INST_t *mac, PUCCH_sched_t *p
       }
       NR_PUCCH_Resource_t *sr_pucch =
           find_pucch_resource_from_list(pucch_Config->resourceToAddModList, *sr_Config->resource);
-      AssertFatal(sr_pucch != NULL, "Couldn't find PUCCH Resource ID for SR in PUCCH resource list\n");
+      if (!sr_pucch) {
+        LOG_E(NR_MAC, "PUCCH resource %ld of the SR not configured\n", *sr_Config->resource);
+        continue;
+      }
+      if (sr_count > 0) {
+        LOG_E(NR_MAC, "%d.%d more than 1 SR in the slot, only the first one is sent\n", frame, slot);
+        break;
+      }
       pucch->pucch_resource = sr_pucch;
       pucch->n_sr = 1;
       /* sr_payload = 1 means that this is a positive SR, sr_payload = 0 means that it is a negative SR */
@@ -2851,7 +2926,6 @@ bool trigger_periodic_scheduling_request(NR_UE_MAC_INST_t *mac, PUCCH_sched_t *p
       }
       pucch->sr_payload = ret;
       sr_count++;
-      AssertFatal(sr_count < 2, "Cannot handle more than 1 SR per slot yet\n");
     }
   }
   return sr_count > 0;
@@ -2892,11 +2966,7 @@ int nr_get_csi_measurements(NR_UE_MAC_INST_t *mac,
   for (int csi_report_id = 0; csi_report_id < csi_measconfig->csi_ReportConfigToAddModList->list.count; csi_report_id++) {
     NR_CSI_ReportConfig_t *csirep = csi_measconfig->csi_ReportConfigToAddModList->list.array[csi_report_id];
 
-    AssertFatal(csirep->reportConfigType.present == NR_CSI_ReportConfig__reportConfigType_PR_aperiodic
-                    || csirep->reportConfigType.present == NR_CSI_ReportConfig__reportConfigType_PR_periodic,
-                "Not supported CSI report type\n");
-
-    // Aperiodic CSI measurements handled in nr_ue_aperiodic_csi_reporting function
+    // Aperiodic CSI measurements handled in nr_ue_aperiodic_csi_reporting function, semi-persistent not supported
     if (csirep->reportConfigType.present != NR_CSI_ReportConfig__reportConfigType_PR_periodic)
       continue;
 
@@ -2919,30 +2989,27 @@ int nr_get_csi_measurements(NR_UE_MAC_INST_t *mac,
       // This CSI Report ID is not associated with current active BWP
       continue;
     }
-    *csi_pucch = find_pucch_resource_from_list(pucch_Config->resourceToAddModList, csi_res_id);
-    AssertFatal(*csi_pucch != NULL, "Couldn't find PUCCH Resource ID for CSI in PUCCH resource list\n");
+    NR_PUCCH_Resource_t *resource = find_pucch_resource_from_list(pucch_Config->resourceToAddModList, csi_res_id);
+    if (!resource) {
+      LOG_E(NR_MAC, "PUCCH resource %d of the CSI report not configured\n", csi_res_id);
+      continue;
+    }
     LOG_D(NR_MAC, "Preparing CSI report in frame %d slot %d CSI report ID %d\n", frame, slot, csi_report_id);
     int temp_priority = compute_csi_priority(mac, csirep);
-    if (num_csi > 0) {
-      // need to verify if we can multiplex multiple CSI report
-      if (pucch_Config->multi_CSI_PUCCH_ResourceList) {
-        AssertFatal(false, "Multiplexing multiple CSI report in a single PUCCH not supported yet\n");
-      } else if (temp_priority < csi_priority) {
-        // we discard previous report
-        csi_priority = temp_priority;
-        num_csi = 1;
-        // 38.214 section 5.2.3: "For both Type I and Type II reports configured for PUCCH but transmitted
-        // on PUSCH, the determination of the payload for CSI part 1 and CSI part 2 follows that of PUCCH
-        // as described in Clause 5.2.4." Hence WIDEBAND_ON_PUCCH is used here regardless of whether
-        // the CSI report is sent on PUCCH or PUSCH.
-        *csi_payload = nr_get_csi_payload(mac, csi_report_id, WIDEBAND_ON_PUCCH, csi_measconfig);
-      } else
-        continue;
-    } else {
-      num_csi = 1;
-      csi_priority = temp_priority;
-      *csi_payload = nr_get_csi_payload(mac, csi_report_id, WIDEBAND_ON_PUCCH, csi_measconfig);
-    }
+    // TODO multiplex several reports in multi-CSI-PUCCH-ResourceList if configured: only the one of highest priority is sent
+    if (num_csi > 0 && temp_priority >= csi_priority)
+      continue;
+    // 38.214 section 5.2.3: "For both Type I and Type II reports configured for PUCCH but transmitted
+    // on PUSCH, the determination of the payload for CSI part 1 and CSI part 2 follows that of PUCCH
+    // as described in Clause 5.2.4." Hence WIDEBAND_ON_PUCCH is used here regardless of whether
+    // the CSI report is sent on PUCCH or PUSCH.
+    const nfapi_nr_ue_csi_payload_t payload = nr_get_csi_payload(mac, csi_report_id, WIDEBAND_ON_PUCCH, csi_measconfig);
+    if (payload.p1_bits == 0) // unsupported report
+      continue;
+    num_csi = 1;
+    csi_priority = temp_priority;
+    *csi_payload = payload;
+    *csi_pucch = resource;
   }
   return num_csi;
 }
@@ -3016,7 +3083,7 @@ static nfapi_nr_ue_csi_payload_t get_ssb_sinr_payload(NR_UE_MAC_INST_t *mac,
       int ssbri_bits = ceil_log2_u32(nb_ssb);
 
       // map SSB index to SSB resource table index, copy measurements, sort in descending order
-      NR_RSRP_meas_t sorted_sinr_measurements[nb_ssb];
+      NR_RSRP_meas_t sorted_sinr_measurements[max(nb_ssb, nb_meas)];
       int sorted_idx = 0;
       for (int measured_ssb_idx = 0; measured_ssb_idx < MAX_NB_SSB; measured_ssb_idx++) {
         // searching for the SSB index in the SSB resource table
@@ -3030,7 +3097,10 @@ static nfapi_nr_ue_csi_payload_t get_ssb_sinr_payload(NR_UE_MAC_INST_t *mac,
           }
         }
       }
-      qsort(sorted_sinr_measurements, nb_ssb, sizeof(NR_RSRP_meas_t), compare_ssb_sinr);
+      qsort(sorted_sinr_measurements, sorted_idx, sizeof(NR_RSRP_meas_t), compare_ssb_sinr);
+      // more measurements to report than SSBs in the set: repeat the last one
+      for (; sorted_idx < nb_meas; sorted_idx++)
+        sorted_sinr_measurements[sorted_idx] = sorted_sinr_measurements[sorted_idx - 1];
 
       // TS38.212 v16.5.0: Table 6.3.1.1.2-8A
       for (int i = 0; i < nb_meas; i++) {
@@ -3116,7 +3186,7 @@ static nfapi_nr_ue_csi_payload_t get_ssb_rsrp_payload(NR_UE_MAC_INST_t *mac,
       int ssbri_bits = ceil_log2_u32(nb_ssb);
 
       // map SSB index to SSB resource table index, copy measurements, sort in descending order
-      NR_RSRP_meas_t sorted_rsrp_measurements[nb_ssb];
+      NR_RSRP_meas_t sorted_rsrp_measurements[max(nb_ssb, nb_meas)];
       int sorted_idx = 0;
       for (int measured_ssb_idx = 0; measured_ssb_idx < MAX_NB_SSB; measured_ssb_idx++) {
         // searching for the SSB index in the SSB resource table
@@ -3130,7 +3200,10 @@ static nfapi_nr_ue_csi_payload_t get_ssb_rsrp_payload(NR_UE_MAC_INST_t *mac,
           }
         }
       }
-      qsort(sorted_rsrp_measurements, nb_ssb, sizeof(NR_RSRP_meas_t), compare_ssb_rsrp);
+      qsort(sorted_rsrp_measurements, sorted_idx, sizeof(NR_RSRP_meas_t), compare_ssb_rsrp);
+      // more measurements to report than SSBs in the set: repeat the last one
+      for (; sorted_idx < nb_meas; sorted_idx++)
+        sorted_rsrp_measurements[sorted_idx] = sorted_rsrp_measurements[sorted_idx - 1];
 
       for (int i = 0; i < nb_meas; i++) {
         if (ssbri_bits > 0) {
@@ -3303,7 +3376,10 @@ static nfapi_nr_ue_csi_payload_t get_csirs_RSRP_payload(NR_UE_MAC_INST_t *mac,
       }
     }
   }
-  AssertFatal(n_bits <= 32, "Not supporting CSI report with more than 32 bits\n");
+  if (n_bits > 32) {
+    LOG_E(NR_MAC, "Not supporting CSI report with more than 32 bits\n");
+    n_bits = 0;
+  }
   nfapi_nr_ue_csi_payload_t csi = {.part1_payload = temp_payload, .p1_bits = n_bits, csi.p2_bits = 0};
   return csi;
 }
@@ -3319,6 +3395,8 @@ nfapi_nr_ue_csi_payload_t nr_get_csi_payload(NR_UE_MAC_INST_t *mac,
               "Invalid CSI report ID %d\n",
               csi_report_id);
   nfapi_nr_ue_csi_payload_t csi = {0};
+  if (mac->csi_report_template[csi_report_id].nb_resources == 0) // see compute_csi_bitlen()
+    return csi;
   struct NR_CSI_ReportConfig *csi_reportconfig = csi_MeasConfig->csi_ReportConfigToAddModList->list.array[csi_report_id];
   NR_CSI_ResourceConfigId_t csi_ResourceConfigId = csi_reportconfig->resourcesForChannelMeasurement;
   if (csi_reportconfig->ext2 && csi_reportconfig->ext2->reportQuantity_r16) {
@@ -3330,7 +3408,7 @@ nfapi_nr_ue_csi_payload_t nr_get_csi_payload(NR_UE_MAC_INST_t *mac,
         LOG_E(NR_MAC, "CSI Reporting of CSI-RS based SINR not yet available\n");
         break;
       default:
-        AssertFatal(1 == 0, "Invalid CSI report quantity r16 type %d\n", csi_reportconfig->ext2->reportQuantity_r16->present);
+        LOG_E(NR_MAC, "Invalid CSI report quantity r16 type %d\n", csi_reportconfig->ext2->reportQuantity_r16->present);
     }
   } else {
     switch (csi_reportconfig->reportQuantity.present) {
@@ -3396,7 +3474,7 @@ static void set_time_alignment(NR_UE_MAC_INST_t *mac, int ta, ta_type_t type, in
   nr_timer_start(&mac->time_alignment_timer);
 }
 
-static void handle_rar_reception(NR_UE_MAC_INST_t *mac, NR_MAC_RAR *rar, frame_t frame, int slot)
+static bool handle_rar_reception(NR_UE_MAC_INST_t *mac, NR_MAC_RAR *rar, frame_t frame, int slot)
 {
   RAR_grant_t rar_grant;
   RA_config_t *ra = &mac->ra;
@@ -3430,14 +3508,13 @@ static void handle_rar_reception(NR_UE_MAC_INST_t *mac, NR_MAC_RAR *rar, frame_t
                                            rar_grant.Msg3_t_alloc);
   if (!tda_info.valid_tda || tda_info.nrOfSymbols == 0) {
     LOG_E(MAC, "Cannot schedule Msg3. Something wrong in TDA information\n");
-    // resume RAR response window timer if MSG2 decoding failed
-    nr_timer_suspension(&mac->ra.response_window_timer, false);
-    return;
+    return false;
   }
   frame_t frame_tx = 0;
   int slot_tx = 0;
   const int ntn_ue_koffset = GET_NTN_UE_K_OFFSET(&mac->phy_config.config_req.ntn_config, mac->current_UL_BWP->scs);
-  int ret = nr_ue_pusch_scheduler(mac, 1, frame, slot, &frame_tx, &slot_tx, tda_info.k2 + ntn_ue_koffset);
+  if (nr_ue_pusch_scheduler(mac, 1, frame, slot, &frame_tx, &slot_tx, tda_info.k2 + ntn_ue_koffset) == -1)
+    return false;
 
   // TA command
   const int ta = rar->TA2 + (rar->TA1 << 5);
@@ -3448,7 +3525,7 @@ static void handle_rar_reception(NR_UE_MAC_INST_t *mac, NR_MAC_RAR *rar, frame_t
   // else ignore the received Timing Advance Command
   LOG_D(NR_MAC,
         "[UE %d] RAR %d.%d RAPID %u absolute TA %d Msg3 %d.%d k2 %ld NTN K-offset %d "
-        "Msg3-scheduled %d timeAlignmentTimer %s TA-action %s\n",
+        "timeAlignmentTimer %s TA-action %s\n",
         mac->ue_id,
         frame,
         slot,
@@ -3458,7 +3535,6 @@ static void handle_rar_reception(NR_UE_MAC_INST_t *mac, NR_MAC_RAR *rar, frame_t
         slot_tx,
         tda_info.k2,
         ntn_ue_koffset,
-        ret != -1,
         ta_timer_active ? "active" : "inactive",
         ta_timer_active ? "ignored" : "applied");
 
@@ -3493,34 +3569,33 @@ static void handle_rar_reception(NR_UE_MAC_INST_t *mac, NR_MAC_RAR *rar, frame_t
         tpc_command);
 #endif
 
-  if (ret != -1) {
-    uint16_t rnti = mac->crnti;
-    // Upon successful reception, set the T-CRNTI to the RAR value
-    // if the RA preamble is selected among the contention-based RA Preambles
-    if (!ra->cfra) {
-      ra->t_crnti = rar->TCRNTI_2 + (rar->TCRNTI_1 << 8);
-      ra->t_crnti_dl_assigned = false;
-      rnti = ra->t_crnti;
-      if (!mac->msg3_C_RNTI)
-        nr_mac_rrc_msg3_ind(mac->ue_id, rnti, false);
-    }
-    fapi_nr_ul_config_request_pdu_t *pdu = lockGet_ul_config(mac, frame_tx, slot_tx, FAPI_NR_UL_CONFIG_TYPE_PUSCH);
-    if (!pdu)
-      return;
-    // Config Msg3 PDU
-    int ret = nr_config_pusch_pdu(mac,
-                                  &tda_info,
-                                  &pdu->pusch_config_pdu,
-                                  NULL,
-                                  NULL,
-                                  &rar_grant,
-                                  rnti,
-                                  NR_SearchSpace__searchSpaceType_PR_common,
-                                  NR_DCI_NONE);
-    if (ret != 0)
-      remove_ul_config_last_item(pdu);
-    release_ul_config(pdu, false);
+  uint16_t rnti = mac->crnti;
+  // Upon successful reception, set the T-CRNTI to the RAR value
+  // if the RA preamble is selected among the contention-based RA Preambles
+  if (!ra->cfra) {
+    ra->t_crnti = rar->TCRNTI_2 + (rar->TCRNTI_1 << 8);
+    ra->t_crnti_dl_assigned = false;
+    rnti = ra->t_crnti;
+    if (!mac->msg3_C_RNTI)
+      nr_mac_rrc_msg3_ind(mac->ue_id, rnti, false);
   }
+  fapi_nr_ul_config_request_pdu_t *pdu = lockGet_ul_config(mac, frame_tx, slot_tx, FAPI_NR_UL_CONFIG_TYPE_PUSCH);
+  if (!pdu)
+    return false;
+  // Config Msg3 PDU
+  int ret = nr_config_pusch_pdu(mac,
+                                &tda_info,
+                                &pdu->pusch_config_pdu,
+                                NULL,
+                                NULL,
+                                &rar_grant,
+                                rnti,
+                                NR_SearchSpace__searchSpaceType_PR_common,
+                                NR_DCI_NONE);
+  if (ret != 0)
+    remove_ul_config_last_item(pdu);
+  release_ul_config(pdu, false);
+  return ret == 0;
 }
 
 /////////////////////////////////////
@@ -3582,7 +3657,13 @@ static void nr_ue_process_rar(NR_UE_MAC_INST_t *mac, nr_downlink_indication_t *d
   ra->RA_backoff_limit = 0;
   LOG_D(NR_MAC, "[%d.%d]: [UE %d][RAPROC] MAC received RAR (current preamble %d)\n", frame, slot, mac->ue_id, preamble_index);
 
+  const uint8_t *end = dlsch_buffer + dl_info->rx_ind->rx_indication_body[pdu_id].pdsch_pdu.pdu_length;
   while (1) {
+    if ((uint8_t *)rarh >= end || (rarh->T == 1 && (uint8_t *)rarh + 1 + sizeof(NR_MAC_RAR) > end)) {
+      LOG_W(NR_MAC, "[UE %d][RAPROC][%d.%d] truncated RAR\n", mac->ue_id, frame, slot);
+      nr_timer_suspension(&ra->response_window_timer, false);
+      break;
+    }
     n_subheaders++;
     if (rarh->T == 1) {
       n_subPDUs++;
@@ -3603,10 +3684,14 @@ static void nr_ue_process_rar(NR_UE_MAC_INST_t *mac, nr_downlink_indication_t *d
       // The MAC entity may stop ra-ResponseWindow (and hence monitoring for Random Access Response(s)) after
       // successful reception of a Random Access Response containing Random Access Preamble identifiers
       // that matches the transmitted PREAMBLE_INDEX.
-      nr_timer_stop(&ra->response_window_timer);
       LOG_A(NR_MAC, "[UE %d][RAPROC][%d.%d] Found RAR with the intended RAPID %d\n", mac->ue_id, frame, slot, rarh->RAPID);
       rar = (NR_MAC_RAR *) (dlsch_buffer + n_subheaders + (n_subPDUs - 1) * sizeof(NR_MAC_RAR));
-      handle_rar_reception(mac, rar, frame, slot);
+      if (!handle_rar_reception(mac, rar, frame, slot)) {
+        // Msg3 cannot be sent: wait for another RAR
+        nr_timer_suspension(&ra->response_window_timer, false);
+        break;
+      }
+      nr_timer_stop(&ra->response_window_timer);
       if (ra->cfra)
         nr_ra_succeeded(mac, frame, slot);
       break;
@@ -4087,7 +4172,7 @@ static nr_dci_format_t nr_extract_dci_00_10(NR_UE_MAC_INST_t *mac,
       dci_pdu_rel15->format_indicator = format_indicator;
       break;
     default :
-      AssertFatal(false, "Invalid RNTI type\n");
+      return NR_DCI_NONE;
   }
   return format;
 }
@@ -4143,7 +4228,9 @@ static nr_dci_format_t nr_extract_dci_info(NR_UE_MAC_INST_t *mac,
 
 nr_dci_format_t nr_ue_process_dci_indication_pdu(NR_UE_MAC_INST_t *mac, frame_t frame, int slot, fapi_nr_dci_indication_pdu_t *dci)
 {
-  const nr_rnti_type_t rnti_type = get_rnti_type(mac, dci->rnti);
+  const int rnti_type = get_rnti_type(mac, dci->rnti);
+  if (rnti_type == NR_UE_RNTI_NONE)
+    return NR_DCI_NONE;
   LOG_D(NR_MAC,
         "Received dci indication (rnti %x, rnti_type %d, dci format %d, n_CCE %d, payloadSize %d, payload %llx)\n",
         dci->rnti,
@@ -4193,6 +4280,10 @@ static int nr_ue_validate_successrar(uint8_t *pduP, int32_t pdu_len, NR_UE_MAC_I
       } else { // S
         n++;
         // TS 38.321 - Figure 6.2.3a-2: successRAR
+        if (n + (int)sizeof(NR_MAC_SUCCESS_RAR) > pdu_len) {
+          LOG_W(NR_MAC, "[UE %d] truncated MsgB\n", mac->ue_id);
+          return pdu_len;
+        }
         const uint8_t *cont_res_id = &pduP[n];
         // a successRAR for another UE does not end the procedure: keep monitoring until msgB-ResponseWindow expires,
         // nr_rar_not_successful() then starts the backoff (TS 38.321 5.1.4a)
@@ -4239,8 +4330,8 @@ static int nr_ue_validate_successrar(uint8_t *pduP, int32_t pdu_len, NR_UE_MAC_I
     } else { // RAPID
       int RAPID = pduP[n] & 0x3F;
       n++;
-      LOG_D(MAC, "RAPID %d\n", RAPID);
-      AssertFatal(false, "FallbackRAR not implemented yet!\n");
+      LOG_W(NR_MAC, "[UE %d] fallbackRAR of RAPID %d not supported, ignored\n", mac->ue_id, RAPID);
+      n += sizeof(NR_MAC_RAR);
     }
   }
   // without a successRAR for this UE, the timing advance and the MAC SDUs of this MsgB are for other UEs
