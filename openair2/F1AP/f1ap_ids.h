@@ -25,6 +25,12 @@ bool cu_add_f1_ue_data(uint32_t ue_id, const f1_ue_data_t *data);
 bool cu_exists_f1_ue_data(uint32_t ue_id);
 bool cu_update_f1_ue_data(uint32_t ue_id, const f1_ue_data_t *data);
 f1_ue_data_t cu_get_f1_ue_data(uint32_t ue_id);
+/**
+ * @brief as cu_get_f1_ue_data(), for the threads that do not own the UE: it may
+ * have been removed.
+ * @return true if there is data for this UE, false otherwise
+ */
+bool cu_find_f1_ue_data(uint32_t ue_id, f1_ue_data_t *data);
 bool cu_remove_f1_ue_data(uint32_t ue_id);
 
 void du_init_f1_ue_data(void);

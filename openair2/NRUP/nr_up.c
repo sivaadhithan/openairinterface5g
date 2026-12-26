@@ -210,7 +210,7 @@ void nr_up_sync_dbs(ue_id_t ue_id, rb_id_t drb_id, uint32_t dbs)
  * Holds the manager lock for both steps. Sets report_polling to true when last DBS sync is missing
  * or older than the poll timer and the poll interval has elapsed.
  * @param[in,out] req transfer request (ue_id, drb_id, pdu), sets report_polling
- * @return false when the PDU is empty and Report Polling is not set, true when the transfer may proceed */
+ * @return false when the PDU is empty and Report Polling is not set or the DRB is gone, true when the transfer may proceed */
 bool nr_up_report_polling(nr_up_transfer_user_data_req_t *req)
 {
   DevAssert(req != NULL);
@@ -218,7 +218,10 @@ bool nr_up_report_polling(nr_up_transfer_user_data_req_t *req)
   const uint64_t now = nr_up_current_time_ms();
   nr_up_manager_lock();
   nr_up_desired_buffer_t *drb_budget = nr_up_manager_lookup_drb(req->ue_id, req->drb_id);
-  AssertFatal(drb_budget != NULL, "%s(): ue %lx drb %u not added\n", __func__, req->ue_id, req->drb_id);
+  if (drb_budget == NULL) { // the UE or the DRB was released since PDCP built this PDU
+    nr_up_manager_unlock();
+    return false;
+  }
 
   /* Takes into account the time since the last poll and the time since the last DBS was received
    * to avoid polling too often (the DU can send DDS autonomously). */

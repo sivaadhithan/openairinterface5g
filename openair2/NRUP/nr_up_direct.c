@@ -21,7 +21,9 @@ static void nr_up_direct_user_data(const nr_up_transfer_user_data_req_t *req)
 {
   DevAssert(req);
 #ifdef PDCP_CUCP_CUUP
-  f1_ue_data_t ue_data = cu_get_f1_ue_data(req->ue_id);
+  f1_ue_data_t ue_data;
+  if (!cu_find_f1_ue_data(req->ue_id, &ue_data))
+    return; // released since PDCP built this PDU
   protocol_ctxt_t ctxt = {.enb_flag = 1, .rntiMaybeUEid = ue_data.secondary_ue};
 #else
   protocol_ctxt_t ctxt = {.enb_flag = 0, .rntiMaybeUEid = req->ue_id};
@@ -86,7 +88,9 @@ void nr_up_direct_dds_user_data(protocol_ctxt_t *ctxt, ue_id_t rlc_ue_id, rb_id_
 static bool nr_up_direct_discard_drb(ue_id_t ue_id, rb_id_t drb_id, int sdu_id)
 {
 #ifdef PDCP_CUCP_CUUP
-  f1_ue_data_t ue_data = cu_get_f1_ue_data(ue_id);
+  f1_ue_data_t ue_data;
+  if (!cu_find_f1_ue_data(ue_id, &ue_data))
+    return true; // no lower layers any more
   protocol_ctxt_t ctxt = {.enb_flag = 1, .rntiMaybeUEid = ue_data.secondary_ue};
 #else
   protocol_ctxt_t ctxt = {.enb_flag = 0, .rntiMaybeUEid = ue_id};

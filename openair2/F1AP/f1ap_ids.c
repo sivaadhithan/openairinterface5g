@@ -87,6 +87,18 @@ f1_ue_data_t cu_get_f1_ue_data(uint32_t ue_id)
   return ued;
 }
 
+bool cu_find_f1_ue_data(uint32_t ue_id, f1_ue_data_t *data)
+{
+  pthread_mutex_lock(&cu2du_mutex);
+  DevAssert(cu2du_ue_mapping.nodes != NULL);
+  uint64_t key = ue_id;
+  bool found = hashtable_is_key_exists(&cu2du_ue_mapping, key) == HASH_TABLE_OK;
+  if (found)
+    *data = *get_hashtable_data(&cu2du_ue_mapping, key);
+  pthread_mutex_unlock(&cu2du_mutex);
+  return found;
+}
+
 bool cu_remove_f1_ue_data(uint32_t ue_id)
 {
   pthread_mutex_lock(&cu2du_mutex);

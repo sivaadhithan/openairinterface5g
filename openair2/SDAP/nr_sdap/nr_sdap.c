@@ -44,39 +44,44 @@ bool sdap_data_req(protocol_ctxt_t *ctxt_p,
                    const uint8_t qfi,
                    const bool rqi,
                    const int pdusession_id) {
-  nr_sdap_entity_t *sdap_entity;
-  sdap_entity = nr_sdap_get_entity(ue_id, pdusession_id);
+  nr_sdap_lock_entities();
+  nr_sdap_entity_t *sdap_entity = nr_sdap_get_entity(ue_id, pdusession_id);
 
   if(sdap_entity == NULL) {
+    nr_sdap_unlock_entities();
     LOG_E(SDAP, "%s:%d:%s: Entity not found with ue: 0x%"PRIx64" and pdusession id: %d\n", __FILE__, __LINE__, __FUNCTION__, ue_id, pdusession_id);
     return 0;
   }
 
-  return sdap_entity->tx_entity(sdap_entity,
-                                ctxt_p,
-                                srb_flag,
-                                mui,
-                                confirm,
-                                sdu_buffer_size,
-                                sdu_buffer,
-                                pt_mode,
-                                sourceL2Id,
-                                destinationL2Id,
-                                qfi,
-                                rqi);
+  bool ret = sdap_entity->tx_entity(sdap_entity,
+                                    ctxt_p,
+                                    srb_flag,
+                                    mui,
+                                    confirm,
+                                    sdu_buffer_size,
+                                    sdu_buffer,
+                                    pt_mode,
+                                    sourceL2Id,
+                                    destinationL2Id,
+                                    qfi,
+                                    rqi);
+  nr_sdap_unlock_entities();
+  return ret;
 }
 
 void sdap_data_ind(int drb_id, int is_gnb, int pdusession_id, ue_id_t ue_id, char *buf, int size)
 {
-  nr_sdap_entity_t *sdap_entity;
-  sdap_entity = nr_sdap_get_entity(ue_id, pdusession_id);
+  nr_sdap_lock_entities();
+  nr_sdap_entity_t *sdap_entity = nr_sdap_get_entity(ue_id, pdusession_id);
 
   if (sdap_entity == NULL) {
+    nr_sdap_unlock_entities();
     LOG_E(SDAP, "Entity not found for ue rnti/ue_id: %lx and pdusession id: %d\n", ue_id, pdusession_id);
     return;
   }
 
   sdap_entity->rx_entity(sdap_entity, drb_id, is_gnb, pdusession_id, ue_id, buf, size);
+  nr_sdap_unlock_entities();
 }
 
 static void sdap_tun_idle_listener_arg_free(void *arg)

@@ -28,6 +28,40 @@ typedef struct {
 
 static nr_sdap_entity_info sdap_info;
 
+/* An entity is deleted by another thread (E1, GTP-U error indication) than the ones that carry the traffic (PDCP, GTP-U):
+ * the latter hold the lock for reading while they use the entity. Only the changes of the list hold it for writing,
+ * and nothing is called meanwhile, so the order with the PDCP lock does not matter. */
+static pthread_rwlock_t sdap_list_lock = PTHREAD_RWLOCK_INITIALIZER;
+
+void nr_sdap_lock_entities(void)
+{
+  int ret = pthread_rwlock_rdlock(&sdap_list_lock);
+  DevAssert(ret == 0);
+}
+
+void nr_sdap_unlock_entities(void)
+{
+  int ret = pthread_rwlock_unlock(&sdap_list_lock);
+  DevAssert(ret == 0);
+}
+
+/** @brief Take an entity out of the list
+ * @param pdusession_id PDU session of the entity, or -1 for any one of the UE
+ * @return the entity, which no other thread uses any more, or NULL */
+static nr_sdap_entity_t *unlink_entity(ue_id_t ue_id, int pdusession_id)
+{
+  int ret = pthread_rwlock_wrlock(&sdap_list_lock);
+  DevAssert(ret == 0);
+  nr_sdap_entity_t **pp = &sdap_info.sdap_entity_llist;
+  while (*pp && ((*pp)->tun.ue_id != ue_id || (pdusession_id != -1 && (*pp)->tun.pdusession_id != pdusession_id)))
+    pp = &(*pp)->next_entity;
+  nr_sdap_entity_t *entity = *pp;
+  if (entity)
+    *pp = entity->next_entity;
+  pthread_rwlock_unlock(&sdap_list_lock);
+  return entity;
+}
+
 instance_t *N3GTPUInst = NULL;
 
 /** @brief Tear down gNB TUN dataplane for one SDAP entity
@@ -676,8 +710,11 @@ static void nr_sdap_add_entity(const int is_gnb, const ue_id_t ue_id, const sdap
   nr_sdap_add_qos_flows_to_drb(sdap_entity, sdap);
 
   // update SDAP entity list pointers
+  int ret = pthread_rwlock_wrlock(&sdap_list_lock);
+  DevAssert(ret == 0);
   sdap_entity->next_entity = sdap_info.sdap_entity_llist;
   sdap_info.sdap_entity_llist = sdap_entity;
+  pthread_rwlock_unlock(&sdap_list_lock);
 
   if (IS_SOFTMODEM_NOS1 && is_gnb) {
     // In NOS1 mode, terminate SDAP for the first UE on the gNB. This allows injecting/receiving
@@ -789,11 +826,8 @@ bool nr_sdap_delete_entity(ue_id_t ue_id, int pdusession_id)
     return false;
   }
 
-  for (nr_sdap_entity_t **pp = &sdap_info.sdap_entity_llist; *pp != NULL; pp = &(*pp)->next_entity) {
-    nr_sdap_entity_t *entity = *pp;
-    if (entity->tun.ue_id != ue_id || entity->tun.pdusession_id != pdusession_id)
-      continue;
-    *pp = entity->next_entity;
+  nr_sdap_entity_t *entity = unlink_entity(ue_id, pdusession_id);
+  if (entity) {
     remove_ip_if(entity);
     free(entity);
     LOG_D(SDAP, "Successfully deleted SDAP entity for UE %lx and PDU Session id %d\n", ue_id, pdusession_id);
@@ -813,13 +847,8 @@ bool nr_sdap_delete_ue_entities(ue_id_t ue_id)
     return false;
   }
 
-  for (nr_sdap_entity_t **pp = &sdap_info.sdap_entity_llist; *pp != NULL;) {
-    nr_sdap_entity_t *entity = *pp;
-    if (entity->tun.ue_id != ue_id) {
-      pp = &(*pp)->next_entity;
-      continue;
-    }
-    *pp = entity->next_entity;
+  nr_sdap_entity_t *entity;
+  while ((entity = unlink_entity(ue_id, -1)) != NULL) {
     remove_ip_if(entity);
     free(entity);
     LOG_I(SDAP, "Successfully deleted SDAP entity for UE %ld\n", ue_id);

@@ -99,25 +99,19 @@ void du_clear_all_ue_states()
 
   rnti_t to_release[NR_NB_RA_PROC_MAX + MAX_MOBILES_PER_GNB];
   int num_release = 0;
-  FOR_EACH_CONNECTED_UE(&mac->UE_info, UE) {
-    rnti_t rnti = UE->rnti;
-    // free all F1 contexts
+  FOR_EACH_CONNECTED_UE(&mac->UE_info, UE)
+    to_release[num_release++] = UE->rnti;
+  FOR_EACH_RA_UE(&mac->UE_info, UE)
+    to_release[num_release++] = UE->rnti;
+
+  for (int i = 0; i < num_release; ++i) {
+    const rnti_t rnti = to_release[i];
+    // the RLC first: an UL SDU it delivers in the PHY threads needs the F1 data and the tunnels
+    nr_mac_release_ue(mac, rnti);
     if (du_exists_f1_ue_data(rnti))
       du_remove_f1_ue_data(rnti);
     nr_mac_du_delete_all_f1u_tunnels(f1inst, rnti);
-    to_release[num_release++] = rnti;
   }
-
-  FOR_EACH_RA_UE(&mac->UE_info, UE) {
-    rnti_t rnti = UE->rnti;
-    // free all F1 contexts
-    if (du_exists_f1_ue_data(UE->rnti))
-      du_remove_f1_ue_data(UE->rnti);
-    newGtpuDeleteAllTunnels(f1inst, UE->rnti);
-    to_release[num_release++] = rnti;
-  }
-  for (int i = 0; i < num_release; ++i)
-    nr_mac_release_ue(mac, to_release[i]);
 
   NR_SCHED_UNLOCK(&mac->sched_lock);
 }

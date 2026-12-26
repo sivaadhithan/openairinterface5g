@@ -155,6 +155,10 @@ void nr_sdap_submit_ctrl_pdu(ue_id_t ue_id, int sdap_ctrl_pdu_drb, nr_sdap_ul_hd
 /* Entity Handling Related Functions */
 nr_sdap_entity_t *nr_sdap_get_entity(ue_id_t ue_id, int pdusession_id);
 
+/** @brief Keep the entities from being deleted while a thread that does not own the UE uses one */
+void nr_sdap_lock_entities(void);
+void nr_sdap_unlock_entities(void);
+
 sdap_config_t nr_sdap_get_config(const int is_gnb, const NR_SDAP_Config_t *sdap_Config, const int drb_id);
 
 void nr_sdap_release_drb(ue_id_t ue_id, int drb_id, int pdusession_id);
