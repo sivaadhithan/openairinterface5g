@@ -352,6 +352,11 @@ static void xnap_gNB_generate_handover_cancel(instance_t instance, xnap_handover
  * connections), and dial every configured candidate gNB */
 static void xnap_gNB_handle_register_gnb(instance_t instance, xnap_register_gnb_req_t *req)
 {
+  if (xnap_get_inst(instance)) {
+    // the AMF came back: the Xn connections do not depend on it
+    LOG_I(XNAP, "[gNB %ld] Xn instance already exists\n", instance);
+    return;
+  }
   xnap_create_inst(instance, &req->ng_setup_info, &req->net_config);
   xnap_gnb_inst_t *inst = xnap_get_inst(instance);
 

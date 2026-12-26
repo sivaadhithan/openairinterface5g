@@ -373,6 +373,11 @@ bool decodePDUSessionResourceSetup(pdusession_transfer_t *out, const OCTET_STRIN
     switch (pdusessionTransfer_ies->id) {
       // UL NG-U UP TNL Information (Mandatory)
       case NGAP_ProtocolIE_ID_id_UL_NGU_UP_TNLInformation:
+        if (pdusessionTransfer_ies->value.choice.UPTransportLayerInformation.present != NGAP_UPTransportLayerInformation_PR_gTPTunnel) {
+          LOG_E(NR_RRC, "PDUSessionResourceSetupRequestTransfer: unsupported UP transport layer information\n");
+          ASN_STRUCT_FREE(asn_DEF_NGAP_PDUSessionResourceSetupRequestTransfer, decoded);
+          return false;
+        }
         out->n3_incoming = decode_TNLInformation(pdusessionTransfer_ies->value.choice.UPTransportLayerInformation.choice.gTPTunnel);
         break;
 

@@ -25,6 +25,32 @@ static XNAP_UESecurityCapabilities_t xnap_encode_security_capabilities(const xna
   return out;
 }
 
+/** @brief First 16 algorithms of a bitmap which is extensible: SIZE(16, ...) */
+static uint16_t security_algorithms(const BIT_STRING_t *in)
+{
+  if (in->size == 0)
+    return 0;
+  BIT_STRING_t first16 = *in;
+  if (first16.size > 2) {
+    first16.size = 2;
+    first16.bits_unused = 0;
+  }
+  return BIT_STRING_to_uint16(&first16);
+}
+
+/** @brief Decode a transport layer address, IPv4 only
+ * @return false for another one (IPv6, dual stack) */
+static bool decode_ipv4_address(const BIT_STRING_t *in, transport_layer_addr_t *out)
+{
+  if (in->size != 4 || in->bits_unused != 0) {
+    PRINT_ERROR("Transport layer address of %zu bytes not supported, only IPv4\n", in->size);
+    return false;
+  }
+  memcpy(out->buffer, in->buf, 4);
+  out->length = 4;
+  return true;
+}
+
 /**
  * @brief XnAP security capabilities decoding
  */
@@ -33,10 +59,10 @@ static bool decode_xnap_ue_security_capabilities(const XNAP_UESecurityCapabiliti
   DevAssert(in != NULL);
   DevAssert(out != NULL);
 
-  out->nRencryption_algorithms = BIT_STRING_to_uint16(&in->nr_EncyptionAlgorithms);
-  out->nRintegrity_algorithms = BIT_STRING_to_uint16(&in->nr_IntegrityProtectionAlgorithms);
-  out->eUTRAencryption_algorithms = BIT_STRING_to_uint16(&in->e_utra_EncyptionAlgorithms);
-  out->eUTRAintegrity_algorithms = BIT_STRING_to_uint16(&in->e_utra_IntegrityProtectionAlgorithms);
+  out->nRencryption_algorithms = security_algorithms(&in->nr_EncyptionAlgorithms);
+  out->nRintegrity_algorithms = security_algorithms(&in->nr_IntegrityProtectionAlgorithms);
+  out->eUTRAencryption_algorithms = security_algorithms(&in->e_utra_EncyptionAlgorithms);
+  out->eUTRAintegrity_algorithms = security_algorithms(&in->e_utra_IntegrityProtectionAlgorithms);
 
   return true;
 }
@@ -70,10 +96,8 @@ static bool decode_xnap_ul_ngu_tnl_info(const XNAP_UPTransportLayerInformation_t
   const XNAP_GTPtunnelTransportLayerInformation_t *gtp = in->choice.gtpTunnel;
   DevAssert(gtp != NULL);
 
-  uint32_t addr = 0;
-  BIT_STRING_TO_TRANSPORT_LAYER_ADDRESS_IPv4(&gtp->tnl_address, addr);
-  memcpy(out->addr.buffer, &addr, sizeof(addr));
-  out->addr.length = 4;
+  if (!decode_ipv4_address(&gtp->tnl_address, &out->addr))
+    return false;
   OCTET_STRING_TO_INT32(&gtp->gtp_teid, out->teid);
 
   return true;
@@ -136,6 +160,9 @@ static bool decode_xnap_qos_flows_to_be_setup_list(const XNAP_QoSFlowsToBeSetup_
     if (qchar->present == XNAP_QoSCharacteristics_PR_non_dynamic) {
       qo->qos_params.qos_type = NON_DYNAMIC;
       qo->qos_params.nondyn.fiveQI = qchar->choice.non_dynamic->fiveQI;
+    } else if (qchar->present != XNAP_QoSCharacteristics_PR_dynamic) {
+      PRINT_ERROR("Unsupported QoS characteristics choice %d\n", qchar->present);
+      return false;
     } else {
       const XNAP_Dynamic5QIDescriptor_t *dyn = qchar->choice.dynamic;
 
@@ -450,10 +477,9 @@ bool decode_xnap_handover_request(xnap_handover_req_t *out, const XNAP_XnAP_PDU_
 
         asn_INTEGER2uint64(&ctx->ng_c_UE_reference, &out->ue_context.ngc_ue_sig_ref);
 
-        uint32_t cp_tnl_addr = 0;
-        BIT_STRING_TO_TRANSPORT_LAYER_ADDRESS_IPv4(&ctx->cp_TNL_info_source.choice.endpointIPAddress, cp_tnl_addr);
-        memcpy(out->ue_context.cp_tnl_ip_source.buffer, &cp_tnl_addr, sizeof(cp_tnl_addr));
-        out->ue_context.cp_tnl_ip_source.length = 4;
+        if (ctx->cp_TNL_info_source.present != XNAP_CPTransportLayerInformation_PR_endpointIPAddress
+            || !decode_ipv4_address(&ctx->cp_TNL_info_source.choice.endpointIPAddress, &out->ue_context.cp_tnl_ip_source))
+          return false;
 
         asn_INTEGER2ulong(&ctx->ue_AMBR.ul_UE_AMBR, &out->ue_context.ue_ambr.br_ul);
         asn_INTEGER2ulong(&ctx->ue_AMBR.dl_UE_AMBR, &out->ue_context.ue_ambr.br_dl);
@@ -2112,10 +2138,8 @@ static bool decode_xnap_ue_ctx_info_retr(const XNAP_UEContextInfoRetrUECtxtResp_
     PRINT_ERROR("Unsupported CPTransportLayerInformation choice %d\n", in->signalling_TNL_at_source.present);
     return false;
   }
-  uint32_t cp_tnl_addr = 0;
-  BIT_STRING_TO_TRANSPORT_LAYER_ADDRESS_IPv4(&in->signalling_TNL_at_source.choice.endpointIPAddress, cp_tnl_addr);
-  memcpy(out->cp_tnl_ip_source.buffer, &cp_tnl_addr, sizeof(cp_tnl_addr));
-  out->cp_tnl_ip_source.length = 4;
+  if (!decode_ipv4_address(&in->signalling_TNL_at_source.choice.endpointIPAddress, &out->cp_tnl_ip_source))
+    return false;
 
   if (!decode_xnap_ue_security_capabilities(&in->ueSecurityCapabilities, &out->security_capabilities))
     return false;

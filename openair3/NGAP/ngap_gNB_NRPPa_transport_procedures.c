@@ -239,6 +239,15 @@ int ngap_gNB_handle_downlink_ue_associated_nrppa_transport(sctp_assoc_t assoc_id
     }
   }
 
+  // an empty OCTET STRING is legal in ASN.1, but there is nothing to answer to it
+  NGAP_FIND_PROTOCOLIE_BY_ID(NGAP_DownlinkUEAssociatedNRPPaTransportIEs_t, ie, container, NGAP_ProtocolIE_ID_id_RoutingID, true);
+  bool empty = ie->value.choice.RoutingID.size == 0;
+  NGAP_FIND_PROTOCOLIE_BY_ID(NGAP_DownlinkUEAssociatedNRPPaTransportIEs_t, ie, container, NGAP_ProtocolIE_ID_id_NRPPa_PDU, true);
+  if (empty || ie->value.choice.NRPPa_PDU.size == 0) {
+    NGAP_ERROR("[SCTP %d] Received NRPPa downlink message without routing ID or PDU\n", assoc_id);
+    return -1;
+  }
+
   MessageDef *msg = itti_alloc_new_message(TASK_NGAP, 0, NGAP_DOWNLINKUEASSOCIATEDNRPPA);
   ngap_downlink_ue_associated_nrppa_t *dl_ue_assoc_nrppa = &NGAP_DOWNLINKUEASSOCIATEDNRPPA(msg);
 
@@ -273,15 +282,23 @@ int ngap_gNB_handle_downlink_non_ue_associated_nrppa_transport(sctp_assoc_t asso
   ngap_gNB_instance_t *ngap_gNB_instance = NULL;
   ngap_gNB_instance = amf_desc_p->ngap_gNB_instance;
 
-  MessageDef *msg = itti_alloc_new_message(TASK_NGAP, 0, NGAP_DOWNLINKNONUEASSOCIATEDNRPPA);
-  ngap_downlink_non_ue_associated_nrppa_t *dl_non_ue_assoc_nrppa = &NGAP_DOWNLINKNONUEASSOCIATEDNRPPA(msg);
-
   // Prepare the NGAP message to forward to NRPPA
   NGAP_DownlinkNonUEAssociatedNRPPaTransport_t *container;
   NGAP_DownlinkNonUEAssociatedNRPPaTransportIEs_t *ie;
 
   // IE: 9.3.1.1 Message Type
   container = &pdu->choice.initiatingMessage->value.choice.DownlinkNonUEAssociatedNRPPaTransport;
+
+  NGAP_FIND_PROTOCOLIE_BY_ID(NGAP_DownlinkNonUEAssociatedNRPPaTransportIEs_t, ie, container, NGAP_ProtocolIE_ID_id_RoutingID, true);
+  bool empty = ie->value.choice.RoutingID.size == 0;
+  NGAP_FIND_PROTOCOLIE_BY_ID(NGAP_DownlinkNonUEAssociatedNRPPaTransportIEs_t, ie, container, NGAP_ProtocolIE_ID_id_NRPPa_PDU, true);
+  if (empty || ie->value.choice.NRPPa_PDU.size == 0) {
+    NGAP_ERROR("[SCTP %d] Received NRPPa downlink message without routing ID or PDU\n", assoc_id);
+    return -1;
+  }
+
+  MessageDef *msg = itti_alloc_new_message(TASK_NGAP, 0, NGAP_DOWNLINKNONUEASSOCIATEDNRPPA);
+  ngap_downlink_non_ue_associated_nrppa_t *dl_non_ue_assoc_nrppa = &NGAP_DOWNLINKNONUEASSOCIATEDNRPPA(msg);
 
   // IE: 9.3.3.13 Routing ID
   NGAP_FIND_PROTOCOLIE_BY_ID(NGAP_DownlinkNonUEAssociatedNRPPaTransportIEs_t, ie, container, NGAP_ProtocolIE_ID_id_RoutingID, true);

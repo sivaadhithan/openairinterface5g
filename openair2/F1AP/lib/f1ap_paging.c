@@ -189,6 +189,7 @@ bool decode_f1ap_paging(f1ap_paging_t *out, const F1AP_F1AP_PDU_t *pdu)
       case F1AP_ProtocolIE_ID_id_UEIdentityIndexValue:
         // (M) UE Identity Index Value
         _EQ_CHECK_INT(ie->value.present, F1AP_PagingIEs__value_PR_UEIdentityIndexValue);
+        _EQ_CHECK_INT(ie->value.choice.UEIdentityIndexValue.present, F1AP_UEIdentityIndexValue_PR_indexLength10);
         out->ue_identity_index_value = BIT_STRING_to_uint32(&ie->value.choice.UEIdentityIndexValue.choice.indexLength10);
         break;
 
@@ -198,6 +199,8 @@ bool decode_f1ap_paging(f1ap_paging_t *out, const F1AP_F1AP_PDU_t *pdu)
         if (ie->value.choice.PagingIdentity.present == F1AP_PagingIdentity_PR_cNUEPagingIdentity) {
           // CN UE Paging Identity (5G-S-TMSI)
           out->identity_type = F1AP_PAGING_IDENTITY_CN_UE;
+          _EQ_CHECK_INT(ie->value.choice.PagingIdentity.choice.cNUEPagingIdentity->present,
+                        F1AP_CNUEPagingIdentity_PR_fiveG_S_TMSI);
           BIT_STRING_t *fiveg_tmsi = &ie->value.choice.PagingIdentity.choice.cNUEPagingIdentity->choice.fiveG_S_TMSI;
           out->identity.cn_ue_paging_identity = BIT_STRING_to_uint64(fiveg_tmsi);
         } else if (ie->value.choice.PagingIdentity.present == F1AP_PagingIdentity_PR_rANUEPagingIdentity) {
