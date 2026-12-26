@@ -51,7 +51,7 @@
 #define NUM_PROCESS_SLOT_TX_BARRIERS 512
 
 // CSI for tracking can have up to 2 resources per slot
-#define MAX_CSI_RES_SLOT 2
+#define MAX_CSI_RES_SLOT 4
 // Threshold to change radio frequency
 #define TRS_CFO_THRESH 500
 

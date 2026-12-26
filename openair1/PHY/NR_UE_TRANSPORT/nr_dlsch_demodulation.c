@@ -75,6 +75,59 @@ static void nr_dlsch_channel_level_median(uint32_t rx_size_symbol,
 // Extraction functions
 //==============================================================================================
 
+// REs of a symbol that the DMRS, or the CDM groups without data, take in each RB of the PDSCH
+static uint32_t get_pdsch_dmrs_re_bitmap(const fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config, int symbol)
+{
+  if (!((dlsch_config->dlDmrsSymbPos >> symbol) & 1))
+    return 0;
+  const bool type1 = dlsch_config->dmrsConfigType == NFAPI_NR_DMRS_TYPE1;
+  if (dlsch_config->n_dmrs_cdm_groups == 1)
+    return type1 ? 0x555 : 0xc3; // alternating REs starting from 0, or REs 0,1 and 6,7
+  if (dlsch_config->n_dmrs_cdm_groups == 2 && !type1)
+    return 0x3cf; // REs 0,1,2,3 and 6,7,8,9
+  return 0xfff; // all REs taken by dmrs
+}
+
+/** @brief REs of the data of a PDSCH symbol that the CSI-RS of the rate matching take
+ * @param re_map for each RB of the BWP up to the last one of the allocation, bitmap of these REs
+ * @return number of these REs in the allocation; re_map is not set if there is no CSI-RS in the symbol */
+int nr_ue_pdsch_csi_re_map(const fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config,
+                           const freq_alloc_bitmap_t *freq_alloc,
+                           int symbol,
+                           uint16_t *re_map)
+{
+  uint32_t csi_bitmap[NFAPI_MAX_NUM_CSI_RATEMATCH]; // LS 16 bits for even RBs, MS 16 bits for odd RBs
+  uint32_t any = 0;
+  for (int i = 0; i < dlsch_config->numCsiRsForRateMatching; i++) {
+    const fapi_nr_dl_config_csirs_pdu_rel15_t *csi = &dlsch_config->csiRsForRateMatching[i];
+    csi_bitmap[i] =
+        build_csi_overlap_bitmap(csi->row, csi->symb_l0, csi->symb_l1, csi->freq_density, csi->freq_domain, symbol);
+    any |= csi_bitmap[i];
+  }
+  if (!any)
+    return 0;
+
+  // the data already avoids the REs of the DMRS
+  const uint32_t data_re = 0xfff & ~get_pdsch_dmrs_re_bitmap(dlsch_config, symbol);
+  int count = 0;
+  for (int rb = freq_alloc->first_rb; rb <= freq_alloc->last_rb; rb++) {
+    re_map[rb] = 0;
+    if (!check_rb_in_bitmap(freq_alloc, rb))
+      continue;
+    const int abs_rb = rb + dlsch_config->BWPStart;
+    uint32_t map = 0;
+    for (int i = 0; i < dlsch_config->numCsiRsForRateMatching; i++) {
+      const fapi_nr_dl_config_csirs_pdu_rel15_t *csi = &dlsch_config->csiRsForRateMatching[i];
+      // a CSI-RS, as the one for tracking, can be narrower than the BWP
+      if (abs_rb >= csi->start_rb && abs_rb < csi->start_rb + csi->nr_of_rbs)
+        map |= abs_rb % 2 ? csi_bitmap[i] >> 16 : csi_bitmap[i];
+    }
+    re_map[rb] = map & data_re;
+    count += __builtin_popcount(re_map[rb]);
+  }
+  return count;
+}
+
 static void nr_dlsch_extract_rbs(uint32_t rxdataF_sz,
                                  c16_t rxdataF[][rxdataF_sz],
                                  uint32_t rx_size_symbol,
@@ -88,7 +141,7 @@ static void nr_dlsch_extract_rbs(uint32_t rxdataF_sz,
                                  const freq_alloc_bitmap_t *freq_alloc,
                                  uint8_t Nl,
                                  NR_DL_FRAME_PARMS *fp,
-                                 uint32_t csi_res_bitmap,
+                                 const uint16_t *csi_re_map, // NULL without CSI-RS in the symbol
                                  int chest_time_type,
                                  uint16_t rnti,
                                  bool is_ptrs)
@@ -107,24 +160,7 @@ static void nr_dlsch_extract_rbs(uint32_t rxdataF_sz,
                 "n_dmrs_cdm_groups %d is illegal\n",
                 n_dmrs_cdm_groups);
 
-  uint32_t dmrs_rb_bitmap = 0;
-  if (pilots) {
-    dmrs_rb_bitmap = 0xfff; // all REs taken by dmrs
-    if (config_type == NFAPI_NR_DMRS_TYPE1 && n_dmrs_cdm_groups == 1)
-      dmrs_rb_bitmap = 0x555; // alternating REs starting from 0
-    if (config_type == NFAPI_NR_DMRS_TYPE2 && n_dmrs_cdm_groups == 1)
-      dmrs_rb_bitmap = 0xc3;  // REs 0,1 and 6,7
-    if (config_type == NFAPI_NR_DMRS_TYPE2 && n_dmrs_cdm_groups == 2)
-      dmrs_rb_bitmap = 0x3cf;  // REs 0,1,2,3 and 6,7,8,9
-  }
-
-  // csi_res_bitmap LS 16 bits for even RBs, MS 16 bits for odd RBs
-  uint32_t csi_res_even = csi_res_bitmap & 0xfff;
-  uint32_t csi_res_odd = (csi_res_bitmap >> 16) & 0xfff;
-  AssertFatal((dmrs_rb_bitmap & csi_res_even) == 0, "DMRS RE overlapping with CSI RE, it shouldn't happen\n");
-  AssertFatal((dmrs_rb_bitmap & csi_res_odd) == 0, "DMRS RE overlapping with CSI RE, it shouldn't happen\n");
-  uint32_t dmrs_csi_overlap_even = csi_res_even | dmrs_rb_bitmap;
-  uint32_t dmrs_csi_overlap_odd = csi_res_odd | dmrs_rb_bitmap;
+  const uint32_t dmrs_rb_bitmap = get_pdsch_dmrs_re_bitmap(dlsch_config, symbol);
   int8_t validDmrsEst;
   if (chest_time_type == 0)
     validDmrsEst = get_valid_dmrs_idx_for_channel_est(dlsch_config->dlDmrsSymbPos, symbol);
@@ -148,7 +184,7 @@ static void nr_dlsch_extract_rbs(uint32_t rxdataF_sz,
         int32_t *dl_ch0 = &dl_ch_estimates[(l * fp->nb_antennas_rx) + aarx]
                                           [get_dmrs_row(dlsch_config->dlDmrsSymbPos, validDmrsEst) * fp->ofdm_symbol_size];
         c16_t *dl_ch0_ext = dl_ch_estimates_ext[(l * fp->nb_antennas_rx) + aarx] + offset;
-        if (!is_ptrs && pilots == 0 && csi_res_bitmap == 0) { // data symbol only
+        if (!is_ptrs && pilots == 0 && !csi_re_map) { // data symbol only
           if (l == 0)
             memcpy(rxF_ext, &rxF[start_re], nb_rb * NR_NB_SC_PER_RB * sizeof(int32_t));
           memcpy(dl_ch0_ext, dl_ch0, nb_rb * NR_NB_SC_PER_RB * sizeof(int32_t));
@@ -158,7 +194,9 @@ static void nr_dlsch_extract_rbs(uint32_t rxdataF_sz,
           for (int rb = start_rb; rb < start_rb + nb_rb; rb++) {
             const uint start_rb_alloc = freq_alloc->first_rb + dlsch_config->BWPStart;
             uint16_t ptrs_re_map = is_ptrs ? get_ptrs_re_bitmap(rb - start_rb_alloc, k_re_ref, k_ptrs, k_rb_ref) : 0;
-            uint32_t overlap_map = (ptrs_re_map & 0xfff) | (rb % 2 ? dmrs_csi_overlap_odd : dmrs_csi_overlap_even);
+            uint32_t overlap_map = (ptrs_re_map & 0xfff) | dmrs_rb_bitmap;
+            if (csi_re_map)
+              overlap_map |= csi_re_map[rb - dlsch_config->BWPStart];
             for (int re = 0; re < NR_NB_SC_PER_RB; re++) {
               if (((overlap_map >> re) & 0x01) == 0) {
                 // DATA RE
@@ -677,46 +715,16 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
   const bool need_rho = (nl >= 2);
 
   int nb_rb_pdsch = freq_alloc->num_rbs;
-  uint32_t csi_res_bitmap = 0;
-  for (int i = 0; i < dlsch_config->numCsiRsForRateMatching; i++) {
-    fapi_nr_dl_config_csirs_pdu_rel15_t *csi_pdu = &dlsch_config->csiRsForRateMatching[i];
-    csi_res_bitmap |= build_csi_overlap_bitmap(csi_pdu->row,
-                                               csi_pdu->symb_l0,
-                                               csi_pdu->symb_l1,
-                                               csi_pdu->freq_density,
-                                               csi_pdu->freq_domain,
-                                               symbol);
-  }
-  LOG_D(PHY, "%d.%d symbol %d csi overlap bitmap %d\n", frame, nr_slot_rx, symbol, csi_res_bitmap);
+  uint16_t csi_re_map[freq_alloc->last_rb + 1];
+  const uint32_t csi_re_count = nr_ue_pdsch_csi_re_map(dlsch_config, freq_alloc, symbol, csi_re_map);
+  LOG_D(PHY, "%d.%d symbol %d: %d REs of CSI-RS in the PDSCH\n", frame, nr_slot_rx, symbol, csi_re_count);
 
   nb_re_pdsch = (pilots == 1) ? ((config_type == NFAPI_NR_DMRS_TYPE1) ? nb_rb_pdsch * (12 - 6 * dlsch_config->n_dmrs_cdm_groups)
                                                                       : nb_rb_pdsch * (12 - 4 * dlsch_config->n_dmrs_cdm_groups))
                               : (nb_rb_pdsch * 12);
   nb_re_pdsch -= ptrs_re_per_symbol;
   // Subtract CSI-RS REs from PDSCH RE count
-  if (csi_res_bitmap != 0) {
-    uint32_t csi_re_count = 0;
-    uint32_t csi_res_even = csi_res_bitmap & 0xfff;
-    uint32_t csi_res_odd = (csi_res_bitmap >> 16) & 0xfff;
-    uint32_t count_even = count_bits(&csi_res_even, 1);
-    uint32_t count_odd = count_bits(&csi_res_odd, 1);
-    for (int rb = freq_alloc->first_rb; rb <= freq_alloc->last_rb; rb++) {
-      if ((freq_alloc->bitmap[rb / 32] >> (rb % 32)) & 0x01) {
-        const int abs_rb = rb + dlsch_config->BWPStart;
-        csi_re_count += (abs_rb % 2 == 0) ? count_even : count_odd;
-      }
-    }
-    nb_re_pdsch = (nb_re_pdsch > csi_re_count) ? (nb_re_pdsch - csi_re_count) : 0;
-    if (csi_re_count > 0) {
-      LOG_D(NR_PHY,
-            "[CSI OVERLAP] Frame/Slot %d.%d Symbol %d: CSI-RS overlapping PDSCH - %d CSI-RS REs skipped, %d data REs extracted\n",
-            frame,
-            nr_slot_rx,
-            symbol,
-            csi_re_count,
-            nb_re_pdsch);
-    }
-  }
+  nb_re_pdsch = (nb_re_pdsch > csi_re_count) ? (nb_re_pdsch - csi_re_count) : 0;
 
   if (nb_re_pdsch == 0) {
     // Symbol fully occupied by DMRS with no multiplexed data (e.g. DMRS Type 1 with
@@ -746,7 +754,7 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
                        freq_alloc,
                        nl,
                        fp,
-                       csi_res_bitmap,
+                       csi_re_count > 0 ? csi_re_map : NULL,
                        ue->chest_time,
                        dlsch->rnti,
                        is_ptrs);

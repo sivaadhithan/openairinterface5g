@@ -80,6 +80,16 @@ static void configure_ta_command(PHY_VARS_NR_UE *ue, fapi_nr_ta_command_pdu *ta_
   ue->ta_command_is_rar = ta_command_pdu->is_rar;
 }
 
+/* The buffers of the PHY have the size of the carrier it started with: a configuration, as the one of a handover to a wider
+ * carrier, cannot go beyond */
+static bool is_in_grid(int start, int size, int n_rb, const char *channel)
+{
+  if (start + size <= n_rb)
+    return true;
+  LOG_E(PHY, "%s: RBs %d to %d out of the carrier of %d RBs, not processed\n", channel, start, start + size - 1, n_rb);
+  return false;
+}
+
 static void nr_ue_scheduled_response_dl(NR_UE_MAC_INST_t *mac,
                                         PHY_VARS_NR_UE *phy,
                                         fapi_nr_dl_config_request_t *dl_config,
@@ -89,6 +99,7 @@ static void nr_ue_scheduled_response_dl(NR_UE_MAC_INST_t *mac,
               "dl_config->number_pdus %d out of bounds\n",
               dl_config->number_pdus);
 
+  const int n_rb_dl = phy->frame_parms.N_RB_DL;
   for (int i = 0; i < dl_config->number_pdus; ++i) {
     fapi_nr_dl_config_request_pdu_t *pdu = dl_config->dl_config_list + i;
     AssertFatal(pdu->pdu_type <= FAPI_NR_DL_CONFIG_TYPES, "pdu_type %d\n", pdu->pdu_type);
@@ -97,12 +108,21 @@ static void nr_ue_scheduled_response_dl(NR_UE_MAC_INST_t *mac,
     switch (pdu->pdu_type) {
       case FAPI_NR_DL_CONFIG_TYPE_DCI:
         AssertFatal(phy_data->phy_pdcch_config.nb_search_space < FAPI_NR_MAX_SS, "Fix array size not large enough\n");
+        const fapi_nr_dl_config_dci_dl_pdu_rel15_t *dci = &pdu->dci_config_pdu.dci_config_rel15;
+        if (!is_in_grid(dci->BWPStart, dci->BWPSize, n_rb_dl, "PDCCH"))
+          break;
         const int nextFree = phy_data->phy_pdcch_config.nb_search_space;
         phy_data->phy_pdcch_config.pdcch_config[nextFree] = pdu->dci_config_pdu.dci_config_rel15;
         phy_data->phy_pdcch_config.nb_search_space++;
         LOG_D(PHY, "Number of DCI SearchSpaces %d\n", phy_data->phy_pdcch_config.nb_search_space);
         break;
       case FAPI_NR_DL_CONFIG_TYPE_CSI_IM:
+        // its RBs, a multiple of 4, can go beyond the BWP: the measurement stops at the end of the BWP
+        if (!is_in_grid(pdu->csiim_config_pdu.csiim_config_rel15.bwp_start,
+                        pdu->csiim_config_pdu.csiim_config_rel15.bwp_size,
+                        n_rb_dl,
+                        "CSI-IM"))
+          break;
         phy_data->csiim_vars.csiim_config_pdu = pdu->csiim_config_pdu.csiim_config_rel15;
         phy_data->csiim_vars.active = true;
         break;
@@ -111,6 +131,11 @@ static void nr_ue_scheduled_response_dl(NR_UE_MAC_INST_t *mac,
         phy_data->prs[phy_data->num_prs++] = pdu->prs_config_pdu;
         break;
       case FAPI_NR_DL_CONFIG_TYPE_CSI_RS:
+        if (!is_in_grid(pdu->csirs_config_pdu.csirs_config_rel15.start_rb,
+                        pdu->csirs_config_pdu.csirs_config_rel15.nr_of_rbs,
+                        n_rb_dl,
+                        "CSI-RS"))
+          break;
         if (phy_data->num_csirs >= MAX_CSI_RES_SLOT) {
           LOG_E(PHY, "more than %d CSI-RS resources in a slot, the last ones are not measured\n", MAX_CSI_RES_SLOT);
           break;
@@ -128,6 +153,8 @@ static void nr_ue_scheduled_response_dl(NR_UE_MAC_INST_t *mac,
       case FAPI_NR_DL_CONFIG_TYPE_DLSCH:
       case FAPI_NR_DL_CONFIG_TYPE_P_DLSCH: {
         fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config_pdu = &pdu->dlsch_config_pdu.dlsch_config_rel15;
+        if (!is_in_grid(dlsch_config_pdu->BWPStart, dlsch_config_pdu->BWPSize, n_rb_dl, "PDSCH"))
+          break;
         phy_data->n_dlsch_codewords = dlsch_config_pdu->n_codewords;
         phy_data->dlsch_config = *dlsch_config_pdu;
 
@@ -259,9 +286,14 @@ static void nr_ue_scheduled_response_ul(PHY_VARS_NR_UE *phy, fapi_nr_ul_config_r
     return;
   }
 
+  const int n_rb_ul = phy->frame_parms.N_RB_UL;
   while (pdu->pdu_type != FAPI_NR_END) {
     switch (pdu->pdu_type) {
       case FAPI_NR_UL_CONFIG_TYPE_PUSCH: {
+        if (!is_in_grid(pdu->pusch_config_pdu.bwp_start, pdu->pusch_config_pdu.bwp_size, n_rb_ul, "PUSCH")) {
+          pdu->pdu_type = FAPI_NR_UL_CONFIG_TYPE_DONE;
+          break;
+        }
         // pusch config pdu
         int current_harq_pid = pdu->pusch_config_pdu.pusch_data.harq_process_id;
         NR_UL_UE_HARQ_t *harq_process_ul_ue = &phy->ul_harq_processes[current_harq_pid];
@@ -299,6 +331,10 @@ static void nr_ue_scheduled_response_ul(PHY_VARS_NR_UE *phy, fapi_nr_ul_config_r
       } break;
 
       case FAPI_NR_UL_CONFIG_TYPE_PUCCH: {
+        if (!is_in_grid(pdu->pucch_config_pdu.bwp_start, pdu->pucch_config_pdu.bwp_size, n_rb_ul, "PUCCH")) {
+          pdu->pdu_type = FAPI_NR_UL_CONFIG_TYPE_DONE;
+          break;
+        }
         bool found = false;
         for (int j = 0; j < 2; j++) {
           if (phy_data->pucch_vars.active[j] == false) {
@@ -325,6 +361,10 @@ static void nr_ue_scheduled_response_ul(PHY_VARS_NR_UE *phy, fapi_nr_ul_config_r
         break;
 
       case FAPI_NR_UL_CONFIG_TYPE_SRS:
+        if (!is_in_grid(pdu->srs_config_pdu.bwp_start, pdu->srs_config_pdu.bwp_size, n_rb_ul, "SRS")) {
+          pdu->pdu_type = FAPI_NR_UL_CONFIG_TYPE_DONE;
+          break;
+        }
         // srs config pdu
         phy_data->srs_vars.srs_config_pdu = pdu->srs_config_pdu;
         phy_data->srs_vars.active = true;

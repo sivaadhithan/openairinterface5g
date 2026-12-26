@@ -131,7 +131,6 @@ void nr_ue_csi_rs_procedures(PHY_VARS_NR_UE *ue,
                              const c16_t rxdataF[][ue->frame_parms.samples_per_slot_wCP],
                              fapi_nr_dl_config_csirs_pdu_rel15_t *csirs_config_pdu,
                              c16_t trs_estimates[][1][ue->frame_parms.ofdm_symbol_size],
-                             const int res_idx,
                              const int trs_sym0);
 
 void trs_freq_correction(PHY_VARS_NR_UE *ue, int cfo);

@@ -784,9 +784,15 @@ void nr_pdcch_dci_indication(const UE_nr_rxtx_proc_t *proc,
       cset_start = rel15->coreset.frequency_domain_resource[0]; // DIAG: was swapped (n_rb<-[0])
       n_rb = rel15->coreset.frequency_domain_resource[1];
     }
+    // REGs of all the candidates, one after the other; the SCI takes the whole coreset
+    int nb_reg = sci_indication ? n_rb * rel15->coreset.duration : 0;
+    for (int c = 0; c < rel15->number_of_candidates; c++)
+      nb_reg += rel15->L[c] * NR_NB_REG_PER_CCE;
+    if (nb_reg == 0)
+      continue;
     for (int m = 0; m < num_monitoring_occ; m++) {
       /// PDCCH/DCI e-sequence (input to rate matching).
-      c16_t pdcch_e_rx[NR_MAX_PDCCH_SIZE];
+      c16_t pdcch_e_rx[nb_reg * RE_PER_RB_OUT_DMRS];
 
       nr_pdcch_demapping_deinterleaving(n_rb,
                                         llr[ss_idx][m],

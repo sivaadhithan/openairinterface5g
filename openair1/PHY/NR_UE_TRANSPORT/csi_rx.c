@@ -550,7 +550,6 @@ void nr_ue_csi_rs_procedures(PHY_VARS_NR_UE *ue,
                              const c16_t rxdataF[][ue->frame_parms.samples_per_slot_wCP],
                              fapi_nr_dl_config_csirs_pdu_rel15_t *csirs_config_pdu,
                              c16_t trs_estimates[][1][ue->frame_parms.ofdm_symbol_size],
-                             const int res_idx,
                              const int trs_sym0)
 {
 
@@ -625,7 +624,7 @@ void nr_ue_csi_rs_procedures(PHY_VARS_NR_UE *ue,
 
   // if we need to measure only RSRP no need to do channel estimation
   if (csirs_config_pdu->measurement_bitmap != 1) {
-    const bool use_trs_buff = (csirs_config_pdu->csi_type == 0 && res_idx == 0);
+    const bool use_trs_buff = (csirs_config_pdu->csi_type == 0 && trs_sym0 < 0);
     nr_csi_rs_channel_estimation(frame_parms,
                                  csirs_config_pdu,
                                  csi_info,
@@ -661,7 +660,9 @@ void nr_ue_csi_rs_procedures(PHY_VARS_NR_UE *ue,
   const uint8_t cqi = sinr_valid && (csirs_config_pdu->measurement_bitmap & 16) ? nr_csi_cqi_from_sinr(precoded_sinr_dB) : 0;
 
   int trs_cfo = 0;
-  const bool do_trs_est = (csirs_config_pdu->csi_type == 0) && (res_idx == 1);
+  // second resource of the pair, in a later symbol than the first one
+  const bool do_trs_est = csirs_config_pdu->csi_type == 0 && trs_sym0 >= 0 && csirs_config_pdu->symb_l0 > trs_sym0
+                          && csirs_config_pdu->freq_density == 3 && csirs_config_pdu->row == 1;
   if (do_trs_est) {
     start_meas_nr_ue_phy(ue, TRS_PROCESSING);
     nr_ue_trs_processing(ue,
@@ -700,7 +701,8 @@ void nr_ue_csi_rs_procedures(PHY_VARS_NR_UE *ue,
             rsrp_dBm, rank_indicator + 1, pmi.i_1_1, pmi.i_1_2, pmi.i_1_3, pmi.i_2, precoded_sinr_dB, cqi);
       break;
     default :
-      AssertFatal(false, "Not supported measurement configuration\n");
+      LOG_E(NR_PHY, "CSI-RS measurement bitmap %d not supported\n", csirs_config_pdu->measurement_bitmap);
+      return;
   }
 
   if (!ue->cont_fo_comp && do_trs_est && csirs_config_pdu->last_trs_slot) {

@@ -312,17 +312,16 @@ void ue_srs_procedures_nr(PHY_VARS_NR_UE *ue,
   // to the SRS REs and splits it over the ports, so the power is given over the whole symbol
   const int srs_amp = nr_ue_ul_amplitude(ue, srs_config_pdu->tx_power, frame_parms->ofdm_symbol_size);
   uint16_t symbol_offset = l0 * frame_parms->ofdm_symbol_size;
-  bool generated = generate_srs_nr(frame_parms,
-                                   txdataF,
-                                   symbol_offset,
-                                   srs_config_pdu->bwp_start,
-                                   &nr_srs_info,
-                                   srs_amp,
-                                   proc->frame_tx,
-                                   proc->nr_slot_tx,
-                                   frame_parms->nb_antennas_tx);
-  DevAssert(generated); // if we can't generate despite the SRS config, there
-                        // is a problem
+  if (!generate_srs_nr(frame_parms,
+                       txdataF,
+                       symbol_offset,
+                       srs_config_pdu->bwp_start,
+                       &nr_srs_info,
+                       srs_amp,
+                       proc->frame_tx,
+                       proc->nr_slot_tx,
+                       frame_parms->nb_antennas_tx))
+    LOG_E(NR_PHY, "%d.%d SRS configuration not valid, nothing transmitted\n", proc->frame_tx, proc->nr_slot_tx);
 }
 
 bool phy_procedures_nrUE_TX(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_tx_t *phy_data, c16_t **txp)
@@ -694,51 +693,12 @@ static int nr_ue_pdsch_procedures(PHY_VARS_NR_UE *ue,
 
 uint32_t compute_csi_rm_unav_res(fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch_config, freq_alloc_bitmap_t *freq_alloc)
 {
+  if (dlsch_config->numCsiRsForRateMatching == 0)
+    return 0;
+  uint16_t re_map[freq_alloc->last_rb + 1];
   uint32_t unav_res = 0;
-  for (int i = 0; i < dlsch_config->numCsiRsForRateMatching; i++) {
-    fapi_nr_dl_config_csirs_pdu_rel15_t *csi_pdu = &dlsch_config->csiRsForRateMatching[i];
-    // check overlapping symbols
-    int num_overlap_symb = 0;
-    // num of consecutive csi symbols from l0 included
-    int num_l0 [18] = {1, 1, 1, 1, 2, 1, 2, 2, 1, 2, 2, 2, 2, 2, 4, 2, 2, 4};
-    int num_symb = num_l0[csi_pdu->row - 1];
-    for (int s = 0; s < num_symb; s++) {
-      int l0_symb = csi_pdu->symb_l0 + s;
-      if (l0_symb >= dlsch_config->start_symbol && l0_symb < dlsch_config->start_symbol + dlsch_config->number_symbols)
-        num_overlap_symb++;
-    }
-    // check also l1 if relevant
-    if (csi_pdu->row == 13 || csi_pdu->row == 14 || csi_pdu->row == 16 || csi_pdu->row == 17) {
-      num_symb += 2;
-      for (int s = 0; s < 2; s++) { // two consecutive symbols including l1
-        int l1_symb = csi_pdu->symb_l1 + s;
-        if (l1_symb >= dlsch_config->start_symbol && l1_symb < dlsch_config->start_symbol + dlsch_config->number_symbols)
-          num_overlap_symb++;
-      }
-    }
-    if (num_overlap_symb == 0)
-      continue;
-    // check number overlapping prbs
-    // assuming CSI is spanning the whole BW
-    AssertFatal(dlsch_config->BWPSize <= csi_pdu->nr_of_rbs, "Assuming CSI-RS is spanning the whold BWP this shouldn't happen\n");
-    int num_overlapping_prbs = 0;
-    for (int rb = freq_alloc->first_rb; rb <= freq_alloc->last_rb; rb++) {
-      if (!check_rb_in_bitmap(freq_alloc, rb))
-        continue;
-      if (csi_pdu->freq_density < 2) {
-        int abs_rb = rb + dlsch_config->BWPStart;
-        if ((abs_rb % 2) == csi_pdu->freq_density)
-          num_overlapping_prbs++;
-      } else {
-        num_overlapping_prbs++;
-      }
-    }
-    // density is number or res per port per rb (over all symbols)
-    int ports [18] = {1, 1, 2, 4, 4, 8, 8, 8, 12, 12, 16, 16, 24, 24, 24, 32, 32, 32};
-    int num_csi_res_per_prb = csi_pdu->freq_density == 3 ? 3 : 1;
-    num_csi_res_per_prb *= ports[csi_pdu->row - 1];
-    unav_res += num_overlapping_prbs * num_csi_res_per_prb * num_overlap_symb / num_symb;
-  }
+  for (int s = dlsch_config->start_symbol; s < dlsch_config->start_symbol + dlsch_config->number_symbols; s++)
+    unav_res += nr_ue_pdsch_csi_re_map(dlsch_config, freq_alloc, s, re_map);
   return unav_res;
 }
 
@@ -1376,18 +1336,13 @@ void pdsch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_
     Computed estimates from first resource is saved and used while estimating second resource.
     */
     c16_t trs_estimates[ue->frame_parms.nb_antennas_rx][1][ue->frame_parms.ofdm_symbol_size];
+    int trs_sym0 = -1; // symbol of the first resource of the pair, -1 before it
     for (int res = 0; res < MAX_CSI_RES_SLOT; res++) {
       if (phy_data->csirs_vars[res].active == 1) {
-        if (res > 0 && phy_data->csirs_vars[res].csirs_config_pdu.csi_type == 0) // tracking CSI
-          AssertFatal(phy_data->csirs_vars[res - 1].active && (phy_data->csirs_vars[res - 1].csirs_config_pdu.csi_type == 0),
-                      "CSI-RS for tracking must have two consecutive active resources\n");
-        nr_ue_csi_rs_procedures(ue,
-                                proc,
-                                rxdataF,
-                                &phy_data->csirs_vars[res].csirs_config_pdu,
-                                trs_estimates,
-                                res,
-                                (res == 1) ? phy_data->csirs_vars[0].csirs_config_pdu.symb_l0 : -1);
+        fapi_nr_dl_config_csirs_pdu_rel15_t *csirs = &phy_data->csirs_vars[res].csirs_config_pdu;
+        nr_ue_csi_rs_procedures(ue, proc, rxdataF, csirs, trs_estimates, trs_sym0);
+        if (csirs->csi_type == 0) // tracking CSI
+          trs_sym0 = trs_sym0 < 0 ? csirs->symb_l0 : -1;
       }
     }
   }

@@ -740,8 +740,6 @@ void nr_generate_pucch3_4(c16_t **txdataF,
 #ifdef DEBUG_NR_PUCCH_TX
   printf("\t [nr_generate_pucch3_4] start function at slot(nr_slot_tx)=%d with payload=%lu and nr_bit=%d\n", nr_slot_tx, pucch_pdu->payload, pucch_pdu->n_bit);
 #endif
-  // b is the block of bits transmitted on the physical channel after payload coding
-  uint64_t b[16];
   // M_bit is the number of bits of block b (payload after encoding)
   uint16_t M_bit = 0;
   // parameter PUCCH-F4-preDFT-OCC-length set of {2,4} -> to use table -1 or -2
@@ -777,6 +775,9 @@ void nr_generate_pucch3_4(c16_t **txdataF,
                                           is_pi_over_2_bpsk_enabled,
                                           add_dmrs);
 
+  // b is the block of bits transmitted on the physical channel after payload coding: up to 4608 with format 3
+  uint64_t b[max(16, (M_bit + 63) / 64)];
+  memset(b, 0, sizeof(b));
   nr_uci_encoding(pucch_pdu->payload, pucch_pdu->n_bit, nrofPRB, M_bit, 0, b, false);
   /*
    * Implementing TS 38.211

@@ -346,6 +346,18 @@ static bool fill_pusch_uci_struct(const NR_PUSCH_Config_t *pusch_Config,
   return true;
 }
 
+// TS 38.211 6.3.1.4: number of RBs of a DFT-s-OFDM PUSCH, 2^a * 3^b * 5^c
+static bool is_dft_size(int nb_rb)
+{
+  if (nb_rb < 1)
+    return false;
+  static const int factors[] = {2, 3, 5};
+  for (int i = 0; i < sizeofArray(factors); i++)
+    while (nb_rb % factors[i] == 0)
+      nb_rb /= factors[i];
+  return nb_rb == 1;
+}
+
 // Configuration of Msg3 PDU according to clauses:
 // - 8.3 of 3GPP TS 38.213 version 16.3.0 Release 16
 // - 6.1.2.2 of TS 38.214
@@ -759,15 +771,13 @@ int nr_config_pusch_pdu(NR_UE_MAC_INST_t *mac,
     if (pusch_Config && pusch_Config->dmrs_UplinkForPUSCH_MappingTypeB &&
         pusch_Config->dmrs_UplinkForPUSCH_MappingTypeB->choice.setup->phaseTrackingRS) {
       if (!tp_enabled) {
-        nfapi_nr_ue_ptrs_ports_t ptrs_ports_list;
-        pusch_config_pdu->pusch_ptrs.ptrs_ports_list = &ptrs_ports_list;
         bool valid_ptrs_setup = set_ul_ptrs_values(pusch_Config->dmrs_UplinkForPUSCH_MappingTypeB->choice.setup->phaseTrackingRS->choice.setup,
                                                    pusch_config_pdu->rb_size,
                                                    pusch_config_pdu->mcs_index,
                                                    pusch_config_pdu->mcs_table,
                                                    &pusch_config_pdu->pusch_ptrs.ptrs_freq_density,
                                                    &pusch_config_pdu->pusch_ptrs.ptrs_time_density,
-                                                   &pusch_config_pdu->pusch_ptrs.ptrs_ports_list->ptrs_re_offset,
+                                                   &pusch_config_pdu->pusch_ptrs.ptrs_ports_list[0].ptrs_re_offset,
                                                    &pusch_config_pdu->pusch_ptrs.num_ptrs_ports,
                                                    &pusch_config_pdu->pusch_ptrs.ul_ptrs_power,
                                                    pusch_config_pdu->nr_of_symbols);
@@ -778,6 +788,13 @@ int nr_config_pusch_pdu(NR_UE_MAC_INST_t *mac,
               pusch_config_pdu->pusch_ptrs.ptrs_time_density, pusch_config_pdu->pusch_ptrs.ptrs_freq_density);
       }
     }
+  }
+
+  if (pusch_config_pdu->transform_precoding == NR_PUSCH_Config__transformPrecoder_enabled
+      && !is_dft_size(pusch_config_pdu->rb_size)) {
+    LOG_E(NR_MAC, "%d RBs with transform precoding: possibly due to false DCI, grant ignored\n", pusch_config_pdu->rb_size);
+    mac->stats.bad_dci++;
+    return -1;
   }
 
   LOG_D(NR_MAC,
@@ -1390,6 +1407,10 @@ static void nr_schedule_csirs_reception(NR_UE_MAC_INST_t *mac, int frame, int sl
                         nzpcsi->powerControlOffset,
                         nzpcsi->powerControlOffsetSS,
                         &nzpcsi->resourceMapping);
+    if (csirs_config_pdu->row > 10) { // 16 ports or more: above NR_MAX_CSI_PORTS
+      LOG_E(NR_MAC, "CSI-RS resource %ld with more than %d ports not supported\n", nzpcsi->nzp_CSI_RS_ResourceId, NR_MAX_CSI_PORTS);
+      continue;
+    }
     set_csirs_codebook(mac, csi_measconfig, csi_res_id, csirs_config_pdu);
     dl_config->dl_config_list[dl_config->number_pdus].pdu_type = FAPI_NR_DL_CONFIG_TYPE_CSI_RS;
     dl_config->number_pdus += 1;
