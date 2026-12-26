@@ -31,13 +31,12 @@ const float tdd_ms_period_ext[] = {3.0, 4.0};
  * @param pattern Pointer to the NR_TDD_UL_DL_Pattern_t pattern structure
  * @return Periodicity value in milliseconds.
  */
-static float get_tdd_periodicity(NR_TDD_UL_DL_Pattern_t *pattern)
+static float get_tdd_periodicity(const NR_TDD_UL_DL_Pattern_t *pattern)
 {
-  if (!pattern->ext1) {
+  if (!pattern->ext1 || !pattern->ext1->dl_UL_TransmissionPeriodicity_v1530) {
     LOG_D(NR_MAC, "Setting TDD configuration period to dl_UL_TransmissionPeriodicity %ld\n", pattern->dl_UL_TransmissionPeriodicity);
     return tdd_ms_period_pattern[pattern->dl_UL_TransmissionPeriodicity];
   } else {
-    DevAssert(pattern->ext1->dl_UL_TransmissionPeriodicity_v1530 != NULL);
     LOG_D(NR_MAC,
           "Setting TDD configuration period to dl_UL_TransmissionPeriodicity_v1530 %ld\n",
           *pattern->ext1->dl_UL_TransmissionPeriodicity_v1530);
@@ -49,14 +48,13 @@ static float get_tdd_periodicity(NR_TDD_UL_DL_Pattern_t *pattern)
  * @brief Determines the TDD period index based on pattern periodicities
  * @note  Not applicabile to pattern extension
  * @param tdd Pointer to the NR_TDD_UL_DL_ConfigCommon_t containing patterns
- * @return Index of the TDD period in tdd_ms_period_pattern
+ * @return Index of the TDD period in tdd_ms_period_pattern, -1 if the period is not supported
  */
 int get_tdd_period_idx(NR_TDD_UL_DL_ConfigCommon_t *tdd)
 {
-  int tdd_period_idx = 0;
+  int tdd_period_idx = -1;
   float pattern1_ms = get_tdd_periodicity(&tdd->pattern1);
   float pattern2_ms = tdd->pattern2 ? get_tdd_periodicity(tdd->pattern2) : 0.0;
-  bool found_match = false;
   // Find matching TDD period in the predefined list of periodicities
   for (int i = 0; i < MAX_NUM_PERIODS; i++) {
     if ((pattern1_ms + pattern2_ms) == tdd_ms_period_pattern[i]) {
@@ -68,113 +66,86 @@ int get_tdd_period_idx(NR_TDD_UL_DL_ConfigCommon_t *tdd)
             pattern1_ms,
             pattern2_ms,
             pattern1_ms + pattern2_ms);
-      found_match = true;
       break;
     }
   }
-  // Assert if no match was found
-  AssertFatal(found_match, "The sum of pattern1_ms and pattern2_ms does not match any value in tdd_ms_period_pattern");
+  if (tdd_period_idx < 0)
+    LOG_E(NR_MAC, "TDD period of %f ms + %f ms not supported\n", pattern1_ms, pattern2_ms);
   return tdd_period_idx;
 }
 
 /**
- * @brief Configures the TDD period, including bitmap, in the frame structure
+ * @brief Fills the slot bitmap for one TDD pattern
  *
- * This function sets the TDD period configuration for DL, UL, and mixed slots in
- * the specified frame structure instance, according to the given pattern, and
- * updates the bitmap.
+ * The DL symbols start at the beginning of the pattern and the UL symbols stop at its end. What is
+ * between them is flexible: the slots that are not fully DL or UL are mixed slots.
  *
  * @param pattern NR_TDD_UL_DL_Pattern_t configuration containing TDD slots and symbols configuration
- * @param fs frame_structure_t pointer
- * @param curr_total_slot current position in the slot bitmap to start from
+ * @param scs_shift subcarrier spacing of the carrier relative to the reference one of the pattern
+ * @param pc period configuration to update
+ * @param first_slot position in the slot bitmap to start from
+ * @param num_slots number of slots of the pattern
  *
- * @return Number of slots in the configured TDD period
+ * @return false if the DL and UL symbols do not fit in the pattern
  */
-static uint8_t set_tdd_bmap_period(const NR_TDD_UL_DL_Pattern_t *pattern, tdd_period_config_t *pc, int8_t curr_total_slot)
+static bool set_tdd_bmap_period(const NR_TDD_UL_DL_Pattern_t *pattern,
+                                int scs_shift,
+                                tdd_period_config_t *pc,
+                                int first_slot,
+                                int num_slots)
 {
-  int8_t n_dl_slot = pattern->nrofDownlinkSlots;
-  int8_t n_ul_slot = pattern->nrofUplinkSlots;
-  int8_t n_dl_symbols = pattern->nrofDownlinkSymbols;
-  int8_t n_ul_symbols = pattern->nrofUplinkSymbols;
+  const int dl_symbols = (pattern->nrofDownlinkSlots * NR_SYMBOLS_PER_SLOT + pattern->nrofDownlinkSymbols) << scs_shift;
+  const int ul_symbols = (pattern->nrofUplinkSlots * NR_SYMBOLS_PER_SLOT + pattern->nrofUplinkSymbols) << scs_shift;
 
-  // Total slots in the period: if DL/UL symbols are present, is mixed slot
-  const bool has_mixed_slot = (n_ul_symbols + n_dl_symbols) > 0;
-  int8_t total_slot = has_mixed_slot ? n_dl_slot + n_ul_slot + 1 : n_dl_slot + n_ul_slot;
-
-  /** Update TDD period configuration:
-   * mixed slots with DL symbols are counted as DL slots
-   * mixed slots with UL symbols are counted as UL slots */
-  pc->num_dl_slots += (n_dl_slot + (n_dl_symbols > 0));
-  pc->num_ul_slots += (n_ul_slot + (n_ul_symbols > 0));
-
-  // Populate the slot bitmap for each slot in the TDD period
-  for (int i = 0; i < total_slot; i++) {
-    tdd_bitmap_t *bitmap = &pc->tdd_slot_bitmap[i + curr_total_slot];
-    if (i < n_dl_slot)
+  for (int i = 0; i < num_slots; i++) {
+    const int dl = min(max(dl_symbols - i * NR_SYMBOLS_PER_SLOT, 0), NR_SYMBOLS_PER_SLOT);
+    const int ul = min(max(ul_symbols - (num_slots - 1 - i) * NR_SYMBOLS_PER_SLOT, 0), NR_SYMBOLS_PER_SLOT - dl);
+    tdd_bitmap_t *bitmap = &pc->tdd_slot_bitmap[first_slot + i];
+    *bitmap = (tdd_bitmap_t){.slot_type = TDD_NR_MIXED_SLOT, .num_dl_symbols = dl, .num_ul_symbols = ul};
+    if (dl == NR_SYMBOLS_PER_SLOT)
       bitmap->slot_type = TDD_NR_DOWNLINK_SLOT;
-    else if ((i == n_dl_slot) && has_mixed_slot) {
-      bitmap->slot_type = TDD_NR_MIXED_SLOT;
-      bitmap->num_dl_symbols = n_dl_symbols;
-      bitmap->num_ul_symbols = n_ul_symbols;
-    } else if (n_ul_slot)
+    else if (ul == NR_SYMBOLS_PER_SLOT)
       bitmap->slot_type = TDD_NR_UPLINK_SLOT;
+    // mixed slots with DL symbols are counted as DL slots, mixed slots with UL symbols are counted as UL slots
+    pc->num_dl_slots += dl > 0;
+    pc->num_ul_slots += ul > 0;
   }
 
   LOG_I(NR_MAC,
-        "Set TDD configuration period to: %d DL slots, %d UL slots, %d slots per period (NR_TDD_UL_DL_Pattern is %d DL slots, %d "
-        "UL slots, %d DL symbols, %d UL symbols)\n",
+        "Set TDD configuration period to: %d DL slots, %d UL slots, %d slots per period (NR_TDD_UL_DL_Pattern is %ld DL slots, %ld "
+        "UL slots, %ld DL symbols, %ld UL symbols)\n",
         pc->num_dl_slots,
         pc->num_ul_slots,
-        total_slot,
-        n_dl_slot,
-        n_ul_slot,
-        n_dl_symbols,
-        n_ul_symbols);
-  AssertFatal(n_dl_symbols + n_ul_symbols < 14,
-              "number of mixed slot symbols must be smaller than 14: DL %d, UL %d\n",
-              n_dl_symbols,
-              n_ul_symbols);
-
-  return total_slot;
+        num_slots,
+        pattern->nrofDownlinkSlots,
+        pattern->nrofUplinkSlots,
+        pattern->nrofDownlinkSymbols,
+        pattern->nrofUplinkSymbols);
+  return dl_symbols + ul_symbols <= num_slots * NR_SYMBOLS_PER_SLOT;
 }
 
 /**
  * @brief Configures TDD patterns (1 or 2) in the frame structure
  *
- * This function sets up the TDD configuration in the frame structure by applying
- * DL and UL patterns as defined in NR_TDD_UL_DL_ConfigCommon.
- * It handles both TDD pattern1 and pattern2.
- *
+ * @param mu numerology
  * @param tdd NR_TDD_UL_DL_ConfigCommon_t pointer containing pattern1 and pattern2
  * @param fs  Pointer to the frame structure to update with the configured TDD patterns.
  *
- * @return void
+ * @return false if the patterns do not fit in the TDD period
  */
-static void config_tdd_patterns(const NR_TDD_UL_DL_ConfigCommon_t *tdd, frame_structure_t *fs)
+static bool config_tdd_patterns(int mu, const NR_TDD_UL_DL_ConfigCommon_t *tdd, frame_structure_t *fs)
 {
-  int num_of_patterns = 1;
-  uint8_t nb_slots_p2 = 0;
-  // Reset num dl/ul slots
   tdd_period_config_t *pc = &fs->period_cfg;
   pc->num_dl_slots = 0;
   pc->num_ul_slots = 0;
-  // Pattern1
-  uint8_t nb_slots_p1 = set_tdd_bmap_period(&tdd->pattern1, pc, 0);
-  // Pattern2
-  if (tdd->pattern2) {
-    num_of_patterns++;
-    nb_slots_p2 = set_tdd_bmap_period(tdd->pattern2, pc, nb_slots_p1);
-  }
-  LOG_I(NR_MAC,
-        "Configured %d TDD patterns (total slots: pattern1 = %d, pattern2 = %d)\n",
-        num_of_patterns,
-        nb_slots_p1,
-        nb_slots_p2);
-  AssertFatal(nb_slots_p1 + nb_slots_p2 == fs->numb_slots_period,
-              "total number of slots must equal to %d: p1 %d + p2 %d\n",
-              fs->numb_slots_period,
-              nb_slots_p1,
-              nb_slots_p2);
+  const int scs_shift = max(mu - (int)tdd->referenceSubcarrierSpacing, 0);
+  int slots_p1 = fs->numb_slots_period;
+  if (tdd->pattern2)
+    slots_p1 = min(slots_p1, get_tdd_periodicity(&tdd->pattern1) * fs->numb_slots_frame / 10);
+  bool valid = set_tdd_bmap_period(&tdd->pattern1, scs_shift, pc, 0, slots_p1);
+  if (tdd->pattern2)
+    valid &= set_tdd_bmap_period(tdd->pattern2, scs_shift, pc, slots_p1, fs->numb_slots_period - slots_p1);
+  return valid;
 }
 
 /**
@@ -187,8 +158,10 @@ static void config_tdd_patterns(const NR_TDD_UL_DL_ConfigCommon_t *tdd, frame_st
  * @param tdd_period TDD period
  * @param frame_type type of frame structure (FDD or TDD)
  * @param fs  pointer to the frame structure to update
+ *
+ * @return false if the TDD configuration is wrong: fs is then usable, but does not follow it
  */
-void config_frame_structure(int mu,
+bool config_frame_structure(int mu,
                             const NR_TDD_UL_DL_ConfigCommon_t *tdd_UL_DL_ConfigurationCommon,
                             uint8_t tdd_period,
                             uint8_t frame_type,
@@ -196,15 +169,24 @@ void config_frame_structure(int mu,
 {
   fs->numb_slots_frame = get_slots_per_frame_from_scs(mu);
   fs->frame_type = frame_type;
+  bool valid = true;
   if (frame_type == TDD) {
     fs->numb_period_frame = get_nb_periods_per_frame(tdd_period);
+    if (fs->numb_slots_frame % fs->numb_period_frame) { // period too short for this numerology
+      fs->numb_period_frame = 1;
+      valid = false;
+    }
     fs->numb_slots_period = fs->numb_slots_frame / fs->numb_period_frame;
-    config_tdd_patterns(tdd_UL_DL_ConfigurationCommon, fs);
+    AssertFatal(fs->numb_slots_period <= MAX_NUM_SLOTS_ALLOWED, "numerology %d not supported\n", mu);
+    valid &= config_tdd_patterns(mu, tdd_UL_DL_ConfigurationCommon, fs);
+    if (!valid)
+      LOG_E(NR_MAC, "Wrong TDD configuration for numerology %d\n", mu);
   } else { // FDD
     fs->numb_period_frame = 1;
     fs->numb_slots_period = fs->numb_slots_frame;
   }
   AssertFatal(fs->numb_period_frame > 0, "Frame configuration cannot be configured!\n");
+  return valid;
 }
 
 /**

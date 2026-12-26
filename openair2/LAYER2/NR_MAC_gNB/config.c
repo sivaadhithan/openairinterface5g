@@ -822,15 +822,25 @@ static void config_common(nr_cell_sched_t *cell, const nr_mac_config_t *config, 
   if (cfg->cell_config.frame_duplex_type.value == TDD) {
     cfg->tdd_table.tdd_period.tl.tag = NFAPI_NR_CONFIG_TDD_PERIOD_TAG;
     cfg->num_tlv++;
-    cfg->tdd_table.tdd_period.value = get_tdd_period_idx(scc->tdd_UL_DL_ConfigurationCommon);
+    const int period_idx = get_tdd_period_idx(scc->tdd_UL_DL_ConfigurationCommon);
+    AssertFatal(period_idx >= 0, "wrong TDD period in the gNB configuration\n");
+    cfg->tdd_table.tdd_period.value = period_idx;
     LOG_D(NR_MAC, "Setting TDD configuration period to %d\n", cfg->tdd_table.tdd_period.value);
   }
   frame_structure_t *fs = &cell->frame_structure;
-  config_frame_structure(mu,
-                         scc->tdd_UL_DL_ConfigurationCommon,
-                         cfg->tdd_table.tdd_period.value,
-                         cfg->cell_config.frame_duplex_type.value,
-                         fs);
+  const bool valid = config_frame_structure(mu,
+                                            scc->tdd_UL_DL_ConfigurationCommon,
+                                            cfg->tdd_table.tdd_period.value,
+                                            cfg->cell_config.frame_duplex_type.value,
+                                            fs);
+  AssertFatal(valid, "wrong TDD configuration of the gNB\n");
+  for (int i = 0; fs->frame_type == TDD && i < fs->numb_slots_period; i++) {
+    const tdd_bitmap_t *slot = &fs->period_cfg.tdd_slot_bitmap[i];
+    const int symbols = slot->num_dl_symbols + slot->num_ul_symbols;
+    AssertFatal(slot->slot_type != TDD_NR_MIXED_SLOT || (symbols > 0 && symbols < NR_SYMBOLS_PER_SLOT),
+                "TDD slot %d: the gNB supports neither flexible slots nor mixed slots without guard symbols\n",
+                i);
+  }
   if (cfg->cell_config.frame_duplex_type.value == TDD)
     set_tdd_config_nr(cfg, fs);
 
