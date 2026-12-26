@@ -45,9 +45,10 @@
 #include "RRC/NR_UE/nr_mac_rrc_types.h"
 
 #define NB_CNX_UE 2//MAX_MANAGED_RG_PER_MOBILE
-#define NR_MAX_MEAS_OBJ 64
-#define NR_MAX_MEAS_CONFIG 64
-#define NR_MAX_MEAS_ID 64
+// size of the arrays indexed by the identities of TS 38.331, which go from 1 to 64
+#define NR_MAX_MEAS_OBJ (64 + 1)
+#define NR_MAX_MEAS_CONFIG (64 + 1)
+#define NR_MAX_MEAS_ID (64 + 1)
 #define MAX_QUANTITY_CONFIG 2
 #define NUMBER_OF_NEIGHBORING_CELLS_MAX 8
 

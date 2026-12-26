@@ -264,6 +264,12 @@ static bool check_ul_bwp_config(NR_BWP_UplinkDedicated_t *bwp_Config)
 
 bool check_cellgroup_config(const NR_CellGroupConfig_t *cgConfig)
 {
+  const NR_ReconfigurationWithSync_t *sync = cgConfig->spCellConfig ? cgConfig->spCellConfig->reconfigurationWithSync : NULL;
+  const NR_ServingCellConfigCommon_t *scc = sync ? sync->spCellConfigCommon : NULL;
+  if (scc && scc->ext2 && scc->ext2->ntn_Config_r17 && !scc->ext2->ntn_Config_r17->epochTime_r17) {
+    LOG_E(NR_RRC, "ntn-Config without epochTime in dedicated signalling\n");
+    return false;
+  }
   if (cgConfig->spCellConfig && cgConfig->spCellConfig->spCellConfigDedicated) {
     NR_ServingCellConfig_t *spCellConfigDedicated = cgConfig->spCellConfig->spCellConfigDedicated;
     if (spCellConfigDedicated->csi_MeasConfig) {

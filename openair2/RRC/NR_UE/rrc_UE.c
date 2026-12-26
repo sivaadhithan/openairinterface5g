@@ -361,7 +361,8 @@ static void nr_decode_SI(NR_UE_RRC_SI_INFO *SI_info, NR_SystemInformation_t *si,
         sib19 = typeandinfo->choice.sib19_v1700;
         if (g_log->log_component[NR_RRC].level >= OAILOG_DEBUG)
           xer_fprint(stdout, &asn_DEF_NR_SIB19_r17, (const void *)sib19);
-        nr_rrc_process_ntnconfig(rrc, SI_info, sib19->ntn_Config_r17, frame, false);
+        if (sib19->ntn_Config_r17)
+          nr_rrc_process_ntnconfig(rrc, SI_info, sib19->ntn_Config_r17, frame, false);
         break;
       default:
         break;
@@ -409,8 +410,7 @@ static void nr_rrc_configure_default_SI(NR_UE_RRC_SI_INFO *SI_info,
     SI_info->default_otherSI_map[i] = 0;
   int nb_groups = 0;
   if (si_SchedulingInfo) {
-    nb_groups = si_SchedulingInfo->schedulingInfoList.list.count;
-    AssertFatal(nb_groups <= MAX_SI_GROUPS, "Exceeding max number of SI groups configured\n");
+    nb_groups = min(si_SchedulingInfo->schedulingInfoList.list.count, MAX_SI_GROUPS);
     for (int i = 0; i < nb_groups; i++) {
       NR_SchedulingInfo_t *schedulingInfo = si_SchedulingInfo->schedulingInfoList.list.array[i];
       for (int j = 0; j < schedulingInfo->sib_MappingInfo.list.count; j++) {
@@ -422,9 +422,10 @@ static void nr_rrc_configure_default_SI(NR_UE_RRC_SI_INFO *SI_info,
 
   if (si_SchedulingInfo_v1700) {
     int start_idx = nb_groups;
-    nb_groups += si_SchedulingInfo_v1700->schedulingInfoList2_r17.list.count;
-    AssertFatal(nb_groups <= MAX_SI_GROUPS, "Exceeding max number of SI groups configured\n");
-    for (int i = 0; i < si_SchedulingInfo_v1700->schedulingInfoList2_r17.list.count; i++) {
+    const int nb_groups_v1700 = si_SchedulingInfo_v1700->schedulingInfoList2_r17.list.count;
+    if (start_idx + nb_groups_v1700 > MAX_SI_GROUPS)
+      LOG_E(NR_RRC, "SIB1 schedules %d SI messages, the ones after %d are ignored\n", start_idx + nb_groups_v1700, MAX_SI_GROUPS);
+    for (int i = 0; i < nb_groups_v1700 && start_idx + i < MAX_SI_GROUPS; i++) {
       NR_SchedulingInfo2_r17_t *schedulingInfo2 = si_SchedulingInfo_v1700->schedulingInfoList2_r17.list.array[i];
       for (int j = 0; j < schedulingInfo2->sib_MappingInfo_r17.list.count; j++) {
         NR_SIB_TypeInfo_v1700_t *sib_TypeInfo_v1700 = schedulingInfo2->sib_MappingInfo_r17.list.array[j];
@@ -451,8 +452,10 @@ static bool verify_NTN_access(const NR_UE_RRC_SI_INFO *SI_info, const NR_SIB1_v1
     if (sib19_present)
       break;
   }
-  AssertFatal(!ntn_access || sib19_present, "NTN cell, but SIB19 not configured.\n");
-  return ntn_access && sib19_present;
+  // the UE waits for SIB19 before it accesses the cell: without SIB19 the cell is not used
+  if (ntn_access && !sib19_present)
+    LOG_E(NR_RRC, "NTN cell without SIB19: no access\n");
+  return ntn_access;
 }
 
 static void get_sib19_schedinfo(NR_UE_RRC_SI_INFO *SI_info, NR_SI_SchedulingInfo_v1700_t *si_SchedInfo_v1700)
@@ -528,12 +531,20 @@ static bool nr_rrc_process_sib1(NR_UE_RRC_INST_t *rrc, NR_UE_RRC_SI_INFO *SI_inf
     RRCLOG_W("Ignoring SIB1: cannot read selected PLMN at index %ld\n", rrc->selected_plmn_identity);
     return false;
   }
+  if (!sib1->servingCellConfigCommon) {
+    RRCLOG_E("Ignoring SIB1: no servingCellConfigCommon\n");
+    return false;
+  }
   RRCLOG_A("SIB1 decoded\n");
 
-  plmn_id_t *plmn_id = malloc_or_fail(sizeof(*plmn_id));
-  *plmn_id = selected;
+  // the NAS task reads sn_id: replaced only when it changes, and then not freed
   nr_ue_nas_t *nas = get_ue_nas_info(rrc->ue_id);
-  nas->sn_id = plmn_id;
+  const plmn_id_t *old = nas->sn_id;
+  if (!old || old->mcc != selected.mcc || old->mnc != selected.mnc || old->mnc_digit_length != selected.mnc_digit_length) {
+    plmn_id_t *plmn_id = malloc_or_fail(sizeof(*plmn_id));
+    *plmn_id = selected;
+    nas->sn_id = plmn_id;
+  }
 
   /* Extract 36-bit NR Cell Identity */
   const NR_CellIdentity_t *ci = &plmn_info->cellIdentity;
@@ -554,7 +565,6 @@ static bool nr_rrc_process_sib1(NR_UE_RRC_INST_t *rrc, NR_UE_RRC_SI_INFO *SI_inf
     si_SchedInfo_v1700 = sib1_v1700->si_SchedulingInfo_v1700;
   }
 
-  AssertFatal(sib1->servingCellConfigCommon, "configuration issue in SIB1\n");
   rrc->cell_info.scs = sib1->servingCellConfigCommon->downlinkConfigCommon.initialDownlinkBWP.genericParameters.subcarrierSpacing;
   SI_info->si_windowlength = (sib1->si_SchedulingInfo) ? sib1->si_SchedulingInfo->si_WindowLength : 0;
   // configure default SI
@@ -823,8 +833,65 @@ static void rrc_ue_add_bearer(const int ue_id, const NR_DRB_ToAddMod_t *drb, con
   nr_pdcp_add_drb(GNB_FLAG_NO, ue_id, drb->pdcp_Config, &sdap, sp);
 }
 
+/** @brief Check that the UE supports a RadioBearerConfig, before anything of it is applied */
+static bool check_radio_bearer_config(const NR_UE_RRC_INST_t *rrc, const NR_RadioBearerConfig_t *rbc)
+{
+  const NR_SecurityConfig_t *sec = rbc->securityConfig;
+  if (rrc->as_security_activated && sec) {
+    if (sec->keyToUse && *sec->keyToUse != NR_SecurityConfig__keyToUse_master) {
+      RRCLOG_E("RadioBearerConfig: secondary key not supported\n");
+      return false;
+    }
+    const NR_SecurityAlgorithmConfig_t *algos = sec->securityAlgorithmConfig;
+    if (algos
+        && (algos->cipheringAlgorithm > NR_CipheringAlgorithm_nea2 || !algos->integrityProtAlgorithm
+            || *algos->integrityProtAlgorithm > NR_IntegrityProtAlgorithm_nia2)) {
+      RRCLOG_E("RadioBearerConfig: security algorithms not supported\n");
+      return false;
+    }
+  }
+  for (int i = 0; rbc->srb_ToAddModList && i < rbc->srb_ToAddModList->list.count; i++) {
+    const NR_SRB_ToAddMod_t *srb = rbc->srb_ToAddModList->list.array[i];
+    if (rrc->Srb[srb->srb_Identity] != RB_NOT_PRESENT && srb->discardOnPDCP) {
+      RRCLOG_E("SRB %ld: discardOnPDCP not supported\n", srb->srb_Identity);
+      return false;
+    }
+  }
+  for (int i = 0; rbc->drb_ToAddModList && i < rbc->drb_ToAddModList->list.count; i++) {
+    const NR_DRB_ToAddMod_t *drb = rbc->drb_ToAddModList->list.array[i];
+    bool setup = get_DRB_status(rrc, drb->drb_Identity) == RB_NOT_PRESENT;
+    for (int j = 0; rbc->drb_ToReleaseList && j < rbc->drb_ToReleaseList->list.count; j++)
+      setup |= *rbc->drb_ToReleaseList->list.array[j] == drb->drb_Identity;
+    if (!setup) {
+      if (drb->recoverPDCP) {
+        RRCLOG_E("DRB %ld: recoverPDCP not supported\n", drb->drb_Identity);
+        return false;
+      }
+      continue;
+    }
+    const struct NR_DRB_ToAddMod__cnAssociation *cn = drb->cnAssociation;
+    if (!cn || cn->present == NR_DRB_ToAddMod__cnAssociation_PR_NOTHING
+        || (cn->present == NR_DRB_ToAddMod__cnAssociation_PR_sdap_Config && !cn->choice.sdap_Config)) {
+      RRCLOG_E("DRB %ld: no association to the core network\n", drb->drb_Identity);
+      return false;
+    }
+    const struct NR_PDCP_Config__drb *pdcp = drb->pdcp_Config ? drb->pdcp_Config->drb : NULL;
+    if (!pdcp || !pdcp->pdcp_SN_SizeUL || !pdcp->pdcp_SN_SizeDL || !pdcp->discardTimer) {
+      RRCLOG_E("DRB %ld: incomplete PDCP configuration\n", drb->drb_Identity);
+      return false;
+    }
+    const bool ul_12bits = *pdcp->pdcp_SN_SizeUL == NR_PDCP_Config__drb__pdcp_SN_SizeUL_len12bits;
+    const bool dl_12bits = *pdcp->pdcp_SN_SizeDL == NR_PDCP_Config__drb__pdcp_SN_SizeDL_len12bits;
+    if (ul_12bits != dl_12bits) {
+      RRCLOG_E("DRB %ld: PDCP SN sizes different in UL and DL not supported\n", drb->drb_Identity);
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
- * @brief add, modify and release SRBs and/or DRBs
+ * @brief add, modify and release SRBs and/or DRBs, after check_radio_bearer_config()
  * @ref   3GPP TS 38.331
  */
 static void nr_rrc_ue_process_RadioBearerConfig(NR_UE_RRC_INST_t *rrc, NR_RadioBearerConfig_t *const radioBearerConfig)
@@ -843,16 +910,12 @@ static void nr_rrc_ue_process_RadioBearerConfig(NR_UE_RRC_INST_t *rrc, NR_RadioB
   if (rrc->as_security_activated) {
     if (radioBearerConfig->securityConfig != NULL) {
       // When the field is not included, continue to use the currently configured keyToUse
-      if (radioBearerConfig->securityConfig->keyToUse) {
-        AssertFatal(*radioBearerConfig->securityConfig->keyToUse == NR_SecurityConfig__keyToUse_master,
-                    "Secondary key usage seems not to be implemented\n");
+      if (radioBearerConfig->securityConfig->keyToUse)
         rrc->keyToUse = *radioBearerConfig->securityConfig->keyToUse;
-      }
       // When the field is not included, continue to use the currently configured security algorithm
       const NR_SecurityAlgorithmConfig_t *algos = radioBearerConfig->securityConfig->securityAlgorithmConfig;
       if (algos) {
         rrc->cipheringAlgorithm = algos->cipheringAlgorithm;
-        AssertFatal(algos->integrityProtAlgorithm, "Release of integrityProtAlgorithm (Need R) not supported\n");
         rrc->integrityProtAlgorithm = *algos->integrityProtAlgorithm;
       }
     }
@@ -867,7 +930,6 @@ static void nr_rrc_ue_process_RadioBearerConfig(NR_UE_RRC_INST_t *rrc, NR_RadioB
         rrc->Srb[srb->srb_Identity] = RB_ESTABLISHED;
         add_srb(false, rrc->ue_id, radioBearerConfig->srb_ToAddModList->list.array[cnt], &security_rrc_parameters);
       } else {
-        AssertFatal(srb->discardOnPDCP == NULL, "discardOnPDCP not yet implemented\n");
         if (srb->reestablishPDCP) {
           rrc->Srb[srb->srb_Identity] = RB_ESTABLISHED;
           nr_pdcp_reestablishment(rrc->ue_id, srb->srb_Identity, true, &security_rrc_parameters);
@@ -911,7 +973,6 @@ static void nr_rrc_ue_process_RadioBearerConfig(NR_UE_RRC_INST_t *rrc, NR_RadioB
           /* re-establish */
           nr_pdcp_reestablishment(rrc->ue_id, DRB_id, false, &security_up_parameters);
         }
-        AssertFatal(drb->recoverPDCP == NULL, "recoverPDCP not yet implemented\n");
         /* PDCP reconfiguration */
         if (drb->pdcp_Config)
           nr_pdcp_reconfigure_drb(rrc->ue_id, DRB_id, drb->pdcp_Config);
@@ -980,11 +1041,11 @@ static void nr_rrc_manage_rlc_bearers(NR_UE_RRC_INST_t *rrc, const NR_CellGroupC
           nr_rlc_reestablish_entity(rrc->ue_id, lcid);
         if (rlc_bearer->rlc_Config)
           nr_rlc_reconfigure_entity(rrc->ue_id, lcid, rlc_bearer->rlc_Config);
+      } else if (!rlc_bearer->servedRadioBearer
+                 || rlc_bearer->servedRadioBearer->present == NR_RLC_BearerConfig__servedRadioBearer_PR_NOTHING) {
+        RRCLOG_E("LCID %ld: servedRadioBearer mandatory in case of setup, RLC bearer ignored\n", lcid);
       } else {
         rrc->active_RLC_entity[idx] = true;
-        AssertFatal(rlc_bearer->servedRadioBearer, "servedRadioBearer mandatory in case of setup\n");
-        AssertFatal(rlc_bearer->servedRadioBearer->present != NR_RLC_BearerConfig__servedRadioBearer_PR_NOTHING,
-                    "Invalid RB for RLC configuration\n");
         if (rlc_bearer->servedRadioBearer->present == NR_RLC_BearerConfig__servedRadioBearer_PR_srb_Identity) {
           NR_SRB_Identity_t srb_id = rlc_bearer->servedRadioBearer->choice.srb_Identity;
           nr_rlc_add_srb(rrc->ue_id, srb_id, rlc_bearer);
@@ -1105,9 +1166,8 @@ static void nr_rrc_process_reconfigurationWithSync(NR_UE_RRC_INST_t *rrc,
   if (reconfigurationWithSync->spCellConfigCommon &&
       reconfigurationWithSync->spCellConfigCommon->ext2 &&
       reconfigurationWithSync->spCellConfigCommon->ext2->ntn_Config_r17) {
+    // EPOCH time is always sent if NTN config is sent through DCCH: see check_cellgroup_config()
     NR_NTN_Config_r17_t *ntncfg = reconfigurationWithSync->spCellConfigCommon->ext2->ntn_Config_r17;
-    // EPOCH time is always sent if NTN config is sent through DCCH
-    AssertFatal(ntncfg->epochTime_r17, "NTN-CONFIG sent in dedicated mode should have EPOCHTIME\n");
     const int copy_result = asn_copy(&asn_DEF_NR_NTN_Config_r17, (void **)&rrc->target_ntncfg, ntncfg);
     AssertFatal(copy_result == 0, "unable to copy NR_NTN_Config_r17_t\n");
   }
@@ -1160,9 +1220,9 @@ static bool nr_rrc_cellgroup_configuration(NR_UE_RRC_INST_t *rrc,
           }
         } else {
           // Check dedicated DL BWP for searchSpaceSIB1
-          if (spCellConfig->spCellConfigDedicated->downlinkBWP_ToAddModList) {
-            for (int i = 0; i < spCellConfig->spCellConfigDedicated->downlinkBWP_ToAddModList->list.count; i++) {
-              NR_BWP_Downlink_t *bwp = spCellConfig->spCellConfigDedicated->downlinkBWP_ToAddModList->list.array[i];
+          if (spCellConfigDedicated && spCellConfigDedicated->downlinkBWP_ToAddModList) {
+            for (int i = 0; i < spCellConfigDedicated->downlinkBWP_ToAddModList->list.count; i++) {
+              NR_BWP_Downlink_t *bwp = spCellConfigDedicated->downlinkBWP_ToAddModList->list.array[i];
               if (bwp->bwp_Id == rrc->dl_bwp_id && bwp->bwp_Common && bwp->bwp_Common->pdcch_ConfigCommon
                   && bwp->bwp_Common->pdcch_ConfigCommon->present == NR_SetupRelease_PDCCH_ConfigCommon_PR_setup
                   && bwp->bwp_Common->pdcch_ConfigCommon->choice.setup->searchSpaceSIB1) {
@@ -1183,12 +1243,10 @@ static bool nr_rrc_cellgroup_configuration(NR_UE_RRC_INST_t *rrc,
 
 static bool nr_rrc_ue_process_masterCellGroup(NR_UE_RRC_INST_t *rrc,
                                               OCTET_STRING_t *masterCellGroup,
-                                              long *fullConfig,
                                               int gNB_index,
                                               bool dedicatedsib1,
                                               bool *reconf_with_sync_scc)
 {
-  AssertFatal(!fullConfig, "fullConfig not supported yet\n");
   NR_CellGroupConfig_t *cellGroupConfig = NULL;
   asn_dec_rval_t dec_rval = uper_decode(NULL,
                                         &asn_DEF_NR_CellGroupConfig, //might be added prefix later
@@ -1222,19 +1280,14 @@ static bool nr_rrc_ue_process_masterCellGroup(NR_UE_RRC_INST_t *rrc,
   return true;
 }
 
+/** @return false if the reconfiguration failed: re-establishment triggered or UE in IDLE */
 static bool nr_rrc_process_reconfiguration_v1530(NR_UE_RRC_INST_t *rrc, NR_RRCReconfiguration_v1530_IEs_t *rec_1530, int gNB_index)
 {
-  if (rec_1530->fullConfig) {
-    // TODO perform the full configuration procedure as specified in 5.3.5.11 of 331
-    RRCLOG_E("RRCReconfiguration includes fullConfig but this is not implemented yet\n");
-  }
-
   bool reconf_with_sync_scc = false;
   const bool dedicatedsib1 = rec_1530->dedicatedSIB1_Delivery != NULL;
   if (rec_1530->masterCellGroup) {
     bool ret = nr_rrc_ue_process_masterCellGroup(rrc,
                                                  rec_1530->masterCellGroup,
-                                                 rec_1530->fullConfig,
                                                  gNB_index,
                                                  dedicatedsib1,
                                                  &reconf_with_sync_scc);
@@ -1307,13 +1360,16 @@ static bool nr_rrc_process_reconfiguration_v1530(NR_UE_RRC_INST_t *rrc, NR_RRCRe
                                               0);
         if ((dec_rval.code != RC_OK) && (dec_rval.consumed == 0)) {
           RRCLOG_E("radioBearerConfig2 decode error\n");
-          SEQUENCE_free(&asn_DEF_NR_RadioBearerConfig, RadioBearerConfig, 1);
-        } else
+        } else if (!check_radio_bearer_config(rrc, RadioBearerConfig)) {
+          RRCLOG_E("radioBearerConfig2 ignored\n");
+        } else {
           nr_rrc_ue_process_RadioBearerConfig(rrc, RadioBearerConfig);
+        }
+        ASN_STRUCT_FREE(asn_DEF_NR_RadioBearerConfig, RadioBearerConfig);
       }
     }
   }
-  return dedicatedsib1;
+  return true;
 }
 
 static void handle_meas_reporting_remove(rrcPerNB_t *rrc, int id, NR_UE_Timers_Constants_t *timers)
@@ -1363,9 +1419,9 @@ static void handle_measobj_remove(rrcPerNB_t *rrc, struct NR_MeasObjectToRemoveL
     // for each measObjectId included in the received measObjectToRemoveList
     // that is part of measObjectList in the configuration
     NR_MeasObjectId_t id = *remove_list->list.array[i];
-    if (rrc->MeasObj[id - 1]) {
+    if (rrc->MeasObj[id]) {
       // remove the entry with the matching measObjectId from the measObjectList
-      asn1cFreeStruc(asn_DEF_NR_MeasObjectToAddMod, rrc->MeasObj[id - 1]);
+      asn1cFreeStruc(asn_DEF_NR_MeasObjectToAddMod, rrc->MeasObj[id]);
       // remove all measId associated with this measObjectId from the measIdList
       for (int j = 0; j < NR_MAX_MEAS_ID; j++) {
         if (rrc->MeasId[j] && rrc->MeasId[j]->measObjectId == id) {
@@ -1724,7 +1780,8 @@ static void handle_measid_addmod(rrcPerNB_t *rrc,
               freq = *obj_nr->ssbFrequency;
             else if (obj_nr->refFreqCSI_RS)
               freq = *obj_nr->refFreqCSI_RS;
-            AssertFatal(freq > 0, "Invalid ARFCN frequency for this measurement object\n");
+            if (freq == 0)
+              LOG_E(NR_RRC, "Measurement object %ld without frequency\n", measObjectId);
             if (get_freq_range_from_arfcn(freq) == FR2)
               nr_timer_setup(&timers->T321, 16000, 10); // 16 seconds for FR2
             else
@@ -1801,7 +1858,8 @@ static void nr_rrc_ue_process_measConfig(rrcPerNB_t *rrc,
   }
 }
 
-static void nr_rrc_ue_process_rrcReconfiguration(NR_UE_RRC_INST_t *rrc, int gNB_index, NR_RRCReconfiguration_t *reconfiguration)
+/** @return false if the UE cannot comply with the message: TS 38.331 5.3.5.8.2, no RRCReconfigurationComplete */
+static bool nr_rrc_ue_process_rrcReconfiguration(NR_UE_RRC_INST_t *rrc, int gNB_index, NR_RRCReconfiguration_t *reconfiguration)
 {
   rrcPerNB_t *rrcNB = rrc->perNB + gNB_index;
 
@@ -1809,9 +1867,25 @@ static void nr_rrc_ue_process_rrcReconfiguration(NR_UE_RRC_INST_t *rrc, int gNB_
     case NR_RRCReconfiguration__criticalExtensions_PR_rrcReconfiguration: {
       NR_RRCReconfiguration_IEs_t *ie = reconfiguration->criticalExtensions.choice.rrcReconfiguration;
 
-      bool dedicatedsib1 = false;
-      if (ie->nonCriticalExtension)
-        dedicatedsib1 = nr_rrc_process_reconfiguration_v1530(rrc, ie->nonCriticalExtension, gNB_index);
+      NR_RRCReconfiguration_v1530_IEs_t *rec_1530 = ie->nonCriticalExtension;
+
+      // the procedures not supported, before anything is applied
+      const char *unsupported = NULL;
+      if (rec_1530 && rec_1530->fullConfig)
+        unsupported = "fullConfig";
+      else if (ie->radioBearerConfig && !check_radio_bearer_config(rrc, ie->radioBearerConfig))
+        unsupported = "radioBearerConfig";
+      else if (ie->secondaryCellGroup && IS_SA_MODE(get_softmodem_params()))
+        unsupported = "secondaryCellGroup";
+      if (unsupported) {
+        RRCLOG_E("RRCReconfiguration: %s not supported\n", unsupported);
+        handle_rlf_detection(rrc);
+        return false;
+      }
+
+      const bool dedicatedsib1 = rec_1530 && rec_1530->dedicatedSIB1_Delivery;
+      if (rec_1530 && !nr_rrc_process_reconfiguration_v1530(rrc, rec_1530, gNB_index))
+        return false;
       if (rrc->ho_source.valid)
         rrc->ho_source.meas_config = ie->measConfig != NULL;
 
@@ -1844,13 +1918,16 @@ static void nr_rrc_ue_process_rrcReconfiguration(NR_UE_RRC_INST_t *rrc, int gNB_
           // if the ASN1 decoding fails for the received CellGroup configuration
           // we call the function for RLF (re-establishment if security is activated, going to IDLE otherwise)
           handle_rlf_detection(rrc);
+          return false;
         } else {
           if (LOG_DEBUGFLAG(DEBUG_ASN1))
             xer_fprint(stdout, &asn_DEF_NR_CellGroupConfig, (const void *) cellGroupConfig);
 
           bool ret = nr_rrc_cellgroup_configuration(rrc, cellGroupConfig, gNB_index, dedicatedsib1, NULL);
-          AssertFatal(ret, "CellGroup has wrong configuration for the UE. Unexpected\n");
-          AssertFatal(!IS_SA_MODE(get_softmodem_params()), "secondaryCellGroup only used in NSA for now\n");
+          if (!ret) {
+            ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, cellGroupConfig);
+            return false;
+          }
           nr_mac_rrc_message_t rrc_msg = {0};
           rrc_msg.payload_type = NR_MAC_RRC_CONFIG_CG;
           nr_mac_rrc_config_cg_t *config_cg = &rrc_msg.payload.config_cg;
@@ -1885,7 +1962,7 @@ static void nr_rrc_ue_process_rrcReconfiguration(NR_UE_RRC_INST_t *rrc, int gNB_
     default:
       break;
   }
-  return;
+  return true;
 }
 
 void process_nsa_message(NR_UE_RRC_INST_t *rrc, nsa_message_t nsa_message_type, void *message, int msg_len)
@@ -1927,7 +2004,8 @@ void process_nsa_message(NR_UE_RRC_INST_t *rrc, nsa_message_t nsa_message_type, 
                RadioBearerConfig->drb_ToAddModList->list.array[0]->drb_Identity,
                RadioBearerConfig->securityConfig->securityAlgorithmConfig->cipheringAlgorithm,
                *RadioBearerConfig->securityConfig->keyToUse);
-      nr_rrc_ue_process_RadioBearerConfig(rrc, RadioBearerConfig);
+      if (check_radio_bearer_config(rrc, RadioBearerConfig))
+        nr_rrc_ue_process_RadioBearerConfig(rrc, RadioBearerConfig);
       if (LOG_DEBUGFLAG(DEBUG_ASN1))
         xer_fprint(stdout, &asn_DEF_NR_RadioBearerConfig, (const void *)RadioBearerConfig);
       ASN_STRUCT_FREE(asn_DEF_NR_RadioBearerConfig, RadioBearerConfig);
@@ -2203,7 +2281,9 @@ static void nr_rrc_ue_decode_NR_BCCH_BCH_Message(NR_UE_RRC_INST_t *rrc,
     // not used
   }
 
-  bool barred = rrc->access_barred || bcch_message->message.choice.mib->cellBarred == NR_MIB__cellBarred_barred;
+  bool barred = rrc->access_barred
+                || (bcch_message->message.present == NR_BCCH_BCH_MessageType_PR_mib
+                    && bcch_message->message.choice.mib->cellBarred == NR_MIB__cellBarred_barred);
   int get_sib = 0;
   if (IS_SA_MODE(get_softmodem_params())
       && !SI_info->sib_pending
@@ -2381,7 +2461,6 @@ static void nr_rrc_ue_decode_NR_BCCH_DL_SCH_Message(NR_UE_RRC_INST_t *rrc,
 
 static void rrc_ue_generate_RRCSetupComplete(NR_UE_RRC_INST_t *rrc, const uint8_t Transaction_id)
 {
-  uint8_t buffer[100];
   as_nas_info_t initialNasMsg = {0};
 
   if (IS_SA_MODE(get_softmodem_params())) {
@@ -2420,7 +2499,8 @@ static void rrc_ue_generate_RRCSetupComplete(NR_UE_RRC_INST_t *rrc, const uint8_
     memcpy(initialNasMsg.nas_data, nr_nas_attach_req_imsi_dummy_NSA_case, initialNasMsg.length);
   }
 
-  // Encode RRCSetupComplete
+  // Encode RRCSetupComplete: the NAS message and the other IEs
+  uint8_t buffer[initialNasMsg.length + 100];
   int size = do_RRCSetupComplete(buffer,
                                  sizeof(buffer),
                                  Transaction_id,
@@ -2493,17 +2573,26 @@ static void nr_rrc_rrcsetup_fallback(NR_UE_RRC_INST_t *rrc)
 
 static void nr_rrc_process_rrcsetup(NR_UE_RRC_INST_t *rrc, const NR_RRCSetup_t *rrcSetup)
 {
+  if (rrcSetup->criticalExtensions.present != NR_RRCSetup__criticalExtensions_PR_rrcSetup) {
+    RRCLOG_E("Unsupported criticalExtensions in RRCSetup: ignored\n");
+    return;
+  }
   // if the RRCSetup is received in response to an RRCReestablishmentRequest
   // or RRCResumeRequest or RRCResumeRequest1
   if (rrc->ra_trigger == RRC_CONNECTION_REESTABLISHMENT || rrc->ra_trigger == RRC_RESUME_REQUEST)
     nr_rrc_rrcsetup_fallback(rrc);
 
   // perform the cell group configuration procedure in accordance with the received masterCellGroup
-  bool ret = nr_rrc_ue_process_masterCellGroup(rrc, &rrcSetup->criticalExtensions.choice.rrcSetup->masterCellGroup, NULL, 0, false, NULL);
+  bool ret = nr_rrc_ue_process_masterCellGroup(rrc, &rrcSetup->criticalExtensions.choice.rrcSetup->masterCellGroup, 0, false, NULL);
   if (!ret)
     return;
   // perform the radio bearer configuration procedure in accordance with the received radioBearerConfig
-  nr_rrc_ue_process_RadioBearerConfig(rrc, &rrcSetup->criticalExtensions.choice.rrcSetup->radioBearerConfig);
+  NR_RadioBearerConfig_t *rbc = &rrcSetup->criticalExtensions.choice.rrcSetup->radioBearerConfig;
+  if (!check_radio_bearer_config(rrc, rbc)) {
+    handle_rlf_detection(rrc);
+    return;
+  }
+  nr_rrc_ue_process_RadioBearerConfig(rrc, rbc);
 
   // TODO (not handled) if stored, discard the cell reselection priority information provided by
   // the cellReselectionPriorities or inherited from another RAT
@@ -2675,6 +2764,30 @@ static int8_t nr_rrc_ue_decode_pcch(NR_UE_RRC_INST_t *rrc, const byte_array_t pc
   return 0;
 }
 
+static void nr_rrc_ue_send_securityModeFailure(NR_UE_RRC_INST_t *rrc, NR_RRC_TransactionIdentifier_t tid)
+{
+  NR_UL_DCCH_Message_t ul_dcch_msg = {0};
+  ul_dcch_msg.message.present = NR_UL_DCCH_MessageType_PR_c1;
+  asn1cCalloc(ul_dcch_msg.message.choice.c1, c1);
+  c1->present = NR_UL_DCCH_MessageType__c1_PR_securityModeFailure;
+  asn1cCalloc(c1->choice.securityModeFailure, modeFailure);
+  modeFailure->rrc_TransactionIdentifier = tid;
+  modeFailure->criticalExtensions.present = NR_SecurityModeFailure__criticalExtensions_PR_securityModeFailure;
+  asn1cCalloc(modeFailure->criticalExtensions.choice.securityModeFailure, ext);
+  ext->nonCriticalExtension = NULL;
+
+  uint8_t buffer[200];
+  asn_enc_rval_t enc_rval =
+      uper_encode_to_buffer(&asn_DEF_NR_UL_DCCH_Message, NULL, (void *)&ul_dcch_msg, buffer, sizeof(buffer));
+  AssertFatal(enc_rval.encoded > 0, "ASN1 message encoding failed (%s, %jd)!\n", enc_rval.failed_type->name, enc_rval.encoded);
+  if (LOG_DEBUGFLAG(DEBUG_ASN1))
+    xer_fprint(stdout, &asn_DEF_NR_UL_DCCH_Message, (void *)&ul_dcch_msg);
+  ASN_STRUCT_FREE_CONTENTS_ONLY(asn_DEF_NR_UL_DCCH_Message, &ul_dcch_msg);
+
+  const int srb_id = 1; // SecurityModeFailure in SRB1
+  nr_pdcp_data_req_srb(rrc->ue_id, srb_id, 0, (enc_rval.encoded + 7) / 8, buffer, deliver_pdu_srb_rlc, NULL);
+}
+
 static void nr_rrc_ue_process_securityModeCommand(NR_UE_RRC_INST_t *rrc,
                                                   NR_SecurityModeCommand_t *const securityModeCommand,
                                                   int srb_id,
@@ -2684,39 +2797,24 @@ static void nr_rrc_ue_process_securityModeCommand(NR_UE_RRC_INST_t *rrc,
 {
   RRCLOG_I("Receiving from SRB1 (DL-DCCH), Processing securityModeCommand\n");
 
-  AssertFatal(securityModeCommand->criticalExtensions.present == NR_SecurityModeCommand__criticalExtensions_PR_securityModeCommand,
-        "securityModeCommand->criticalExtensions.present (%d) != "
-        "NR_SecurityModeCommand__criticalExtensions_PR_securityModeCommand\n",
-        securityModeCommand->criticalExtensions.present);
-
-  NR_SecurityConfigSMC_t *securityConfigSMC =
-      &securityModeCommand->criticalExtensions.choice.securityModeCommand->securityConfigSMC;
-
-  switch (securityConfigSMC->securityAlgorithmConfig.cipheringAlgorithm) {
-    case NR_CipheringAlgorithm_nea0:
-    case NR_CipheringAlgorithm_nea1:
-    case NR_CipheringAlgorithm_nea2:
-      RRCLOG_I("Security algorithm is set to nea%ld\n", securityConfigSMC->securityAlgorithmConfig.cipheringAlgorithm);
-      break;
-    default:
-      AssertFatal(0, "Security algorithm not known/supported\n");
+  if (securityModeCommand->criticalExtensions.present != NR_SecurityModeCommand__criticalExtensions_PR_securityModeCommand) {
+    RRCLOG_E("Unsupported criticalExtensions in SecurityModeCommand, reply with SecurityModeFailure\n");
+    nr_rrc_ue_send_securityModeFailure(rrc, securityModeCommand->rrc_TransactionIdentifier);
+    return;
   }
-  rrc->cipheringAlgorithm = securityConfigSMC->securityAlgorithmConfig.cipheringAlgorithm;
 
-  rrc->integrityProtAlgorithm = 0;
-  if (securityConfigSMC->securityAlgorithmConfig.integrityProtAlgorithm != NULL) {
-    switch (*securityConfigSMC->securityAlgorithmConfig.integrityProtAlgorithm) {
-      case NR_IntegrityProtAlgorithm_nia0:
-      case NR_IntegrityProtAlgorithm_nia1:
-      case NR_IntegrityProtAlgorithm_nia2:
-        RRCLOG_I("Integrity protection algorithm is set to nia%ld\n",
-                 *securityConfigSMC->securityAlgorithmConfig.integrityProtAlgorithm);
-        break;
-      default:
-        AssertFatal(0, "Integrity algorithm not known/supported\n");
-    }
-    rrc->integrityProtAlgorithm = *securityConfigSMC->securityAlgorithmConfig.integrityProtAlgorithm;
+  const NR_SecurityAlgorithmConfig_t *algos =
+      &securityModeCommand->criticalExtensions.choice.securityModeCommand->securityConfigSMC.securityAlgorithmConfig;
+  const NR_IntegrityProtAlgorithm_t integrity =
+      algos->integrityProtAlgorithm ? *algos->integrityProtAlgorithm : NR_IntegrityProtAlgorithm_nia0;
+  if (algos->cipheringAlgorithm > NR_CipheringAlgorithm_nea2 || integrity > NR_IntegrityProtAlgorithm_nia2) {
+    RRCLOG_E("nea%ld or nia%ld not supported, reply with SecurityModeFailure\n", algos->cipheringAlgorithm, integrity);
+    nr_rrc_ue_send_securityModeFailure(rrc, securityModeCommand->rrc_TransactionIdentifier);
+    return;
   }
+  RRCLOG_I("Security algorithms are set to nea%ld, nia%ld\n", algos->cipheringAlgorithm, integrity);
+  rrc->cipheringAlgorithm = algos->cipheringAlgorithm;
+  rrc->integrityProtAlgorithm = integrity;
 
   nr_pdcp_entity_security_keys_and_algos_t security_parameters;
   nr_derive_key(RRC_ENC_ALG, rrc->cipheringAlgorithm, rrc->kgnb, security_parameters.ciphering_key);
@@ -2733,11 +2831,6 @@ static void nr_rrc_ue_process_securityModeCommand(NR_UE_RRC_INST_t *rrc,
       nr_pdcp_config_set_security(rrc->ue_id, i, true, &security_parameters);
   }
 
-  NR_UL_DCCH_Message_t ul_dcch_msg = {0};
-
-  ul_dcch_msg.message.present = NR_UL_DCCH_MessageType_PR_c1;
-  asn1cCalloc(ul_dcch_msg.message.choice.c1, c1);
-
   // the SecurityModeCommand message needs to pass the integrity protection check
   // for the UE to declare AS security to be activated
   bool integrity_pass = nr_pdcp_check_integrity_srb(rrc->ue_id, srb_id, msg, msg_size, msg_integrity);
@@ -2747,21 +2840,6 @@ static void nr_rrc_ue_process_securityModeCommand(NR_UE_RRC_INST_t *rrc,
      * - submit the SecurityModeFailure message to lower layers for transmission, upon which the procedure ends.
      */
     RRCLOG_E("integrity of SecurityModeCommand failed, reply with SecurityModeFailure\n");
-    c1->present = NR_UL_DCCH_MessageType__c1_PR_securityModeFailure;
-    asn1cCalloc(c1->choice.securityModeFailure, modeFailure);
-    modeFailure->rrc_TransactionIdentifier = securityModeCommand->rrc_TransactionIdentifier;
-    modeFailure->criticalExtensions.present = NR_SecurityModeFailure__criticalExtensions_PR_securityModeFailure;
-    asn1cCalloc(modeFailure->criticalExtensions.choice.securityModeFailure, ext);
-    ext->nonCriticalExtension = NULL;
-
-    uint8_t buffer[200];
-    asn_enc_rval_t enc_rval =
-        uper_encode_to_buffer(&asn_DEF_NR_UL_DCCH_Message, NULL, (void *)&ul_dcch_msg, buffer, sizeof(buffer));
-    AssertFatal(enc_rval.encoded > 0, "ASN1 message encoding failed (%s, %jd)!\n", enc_rval.failed_type->name, enc_rval.encoded);
-    if (LOG_DEBUGFLAG(DEBUG_ASN1))
-      xer_fprint(stdout, &asn_DEF_NR_UL_DCCH_Message, (void *)&ul_dcch_msg);
-    ASN_STRUCT_FREE_CONTENTS_ONLY(asn_DEF_NR_UL_DCCH_Message, &ul_dcch_msg);
-
     /* disable both ciphering and integrity */
     nr_pdcp_entity_security_keys_and_algos_t null_security_parameters = {0};
     for (int i = 1; i < NR_NUM_SRB; i++) {
@@ -2769,13 +2847,14 @@ static void nr_rrc_ue_process_securityModeCommand(NR_UE_RRC_INST_t *rrc,
         nr_pdcp_config_set_security(rrc->ue_id, i, true, &null_security_parameters);
     }
 
-    srb_id = 1; // SecurityModeFailure in SRB1
-    nr_pdcp_data_req_srb(rrc->ue_id, srb_id, 0, (enc_rval.encoded + 7) / 8, buffer, deliver_pdu_srb_rlc, NULL);
-
+    nr_rrc_ue_send_securityModeFailure(rrc, securityModeCommand->rrc_TransactionIdentifier);
     return;
   }
 
   /* integrity passed, send SecurityModeComplete */
+  NR_UL_DCCH_Message_t ul_dcch_msg = {0};
+  ul_dcch_msg.message.present = NR_UL_DCCH_MessageType_PR_c1;
+  asn1cCalloc(ul_dcch_msg.message.choice.c1, c1);
   c1->present = NR_UL_DCCH_MessageType__c1_PR_securityModeComplete;
 
   asn1cCalloc(c1->choice.securityModeComplete, modeComplete);
@@ -2953,6 +3032,7 @@ static void nr_rrc_ue_process_ueCapabilityEnquiry(NR_UE_RRC_INST_t *rrc, NR_UECa
 
   if (UECapabilityEnquiry->criticalExtensions.present != NR_UECapabilityEnquiry__criticalExtensions_PR_ueCapabilityEnquiry) {
     RRCLOG_E("Invalid criticalExtensions option in UECapabilityEnquiry\n");
+    ASN_STRUCT_RESET(asn_DEF_NR_UL_DCCH_Message, &ul_dcch_msg);
     return;
   }
   NR_UECapabilityEnquiry_IEs_t *ueCapabilityEnquiry_ie = UECapabilityEnquiry->criticalExtensions.choice.ueCapabilityEnquiry;
@@ -3000,6 +3080,7 @@ static void nr_rrc_ue_process_ueCapabilityEnquiry(NR_UE_RRC_INST_t *rrc, NR_UECa
       RRCLOG_I("UECapabilityInformation Encoded %zd bits (%zd bytes)\n", enc_rval.encoded, (enc_rval.encoded + 7) / 8);
       int srb_id = 1; // UECapabilityInformation on SRB1
       nr_pdcp_data_req_srb(rrc->ue_id, srb_id, 0, (enc_rval.encoded + 7) / 8, buffer, deliver_pdu_srb_rlc, NULL);
+      break; // one container, whatever the number of requests for NR
     }
   }
   /* Free struct members after it's done including locally allocated ue_CapabilityRAT_Container */
@@ -3041,6 +3122,10 @@ static int nr_rrc_ue_decode_dcch(NR_UE_RRC_INST_t *rrc,
           break;
 
         case NR_DL_DCCH_MessageType__c1_PR_rrcReconfiguration: {
+          if (Srb_id != 1 && Srb_id != 3) {
+            RRCLOG_E("RRCReconfiguration on SRB%ld: ignored\n", Srb_id);
+            break;
+          }
           if (rrc->reconfig_after_reestab) {
             // if this is the first RRCReconfiguration message after successful completion of the RRC re-establishment procedure
             // resume SRB2 and DRBs that are suspended
@@ -3064,7 +3149,8 @@ static int nr_rrc_ue_decode_dcch(NR_UE_RRC_INST_t *rrc,
             }
             rrc->reconfig_after_reestab = false;
           }
-          nr_rrc_ue_process_rrcReconfiguration(rrc, gNB_indexP, c1->choice.rrcReconfiguration);
+          if (!nr_rrc_ue_process_rrcReconfiguration(rrc, gNB_indexP, c1->choice.rrcReconfiguration))
+            break;
           const int tid = c1->choice.rrcReconfiguration->rrc_TransactionIdentifier;
           // reconfigurationWithSync: the MAC applies it asynchronously. Submitted now, the complete could be sent in the
           // source cell before the MAC switches to the target, and be lost: submit it when the random access succeeds.
@@ -3093,6 +3179,10 @@ static int nr_rrc_ue_decode_dcch(NR_UE_RRC_INST_t *rrc,
           break;
 
         case NR_DL_DCCH_MessageType__c1_PR_rrcReestablishment:
+          if (Srb_id != 1) {
+            RRCLOG_E("RRCReestablishment on SRB%ld: ignored\n", Srb_id);
+            break;
+          }
           RRCLOG_I("Logical Channel DL-DCCH (SRB1), Received RRCReestablishment\n");
           nr_rrc_ue_process_rrcReestablishment(rrc,
                                                gNB_indexP,
@@ -3548,7 +3638,11 @@ void *rrc_nrue(void *notUsed)
 
   case NR_RRC_MAC_VERIFY:
     RRCLOG_W("L2 verification of RRC consistency failed\n");
-    handle_rlf_detection(rrc);
+    if (rrc->ho_source.valid) { // handover command refused: re-establish from the source PCell
+      nr_timer_stop(&rrc->timers_and_constants.T304);
+      handle_t304_expiry(rrc);
+    } else
+      handle_rlf_detection(rrc);
     break;
 
   case NR_RRC_MAC_INAC_IND:
@@ -3815,7 +3909,6 @@ void handle_RRCRelease(NR_UE_RRC_INST_t *rrc)
     asn1cFreeStruc(asn_DEF_NR_RRCRelease, rrc->RRCRelease);
     return;
   }
-  bool suspend = false;
   if (rrc->RRCRelease && rrc->RRCRelease->criticalExtensions.present == NR_RRCRelease__criticalExtensions_PR_rrcRelease) {
     const struct NR_RRCRelease_IEs *rrcReleaseIEs = rrc->RRCRelease->criticalExtensions.choice.rrcRelease;
     if (rrcReleaseIEs->redirectedCarrierInfo)
@@ -3824,16 +3917,11 @@ void handle_RRCRelease(NR_UE_RRC_INST_t *rrc)
       RRCLOG_E("cellReselectionPriorities in RRCRelease not handled\n");
     if (rrcReleaseIEs->deprioritisationReq)
       RRCLOG_I("deprioritisationReq in RRCRelease not applied, UE doesn't support release with deprioritisation\n");
-    if (rrcReleaseIEs->suspendConfig) {
-      suspend = true;
-      // procedures to go in INACTIVE state
-      AssertFatal(false, "Inactive State not supported\n");
-    }
+    if (rrcReleaseIEs->suspendConfig)
+      RRCLOG_E("suspendConfig in RRCRelease: INACTIVE state not supported, going to IDLE\n");
   }
-  if (!suspend) {
-    NR_Release_Cause_t cause = OTHER;
-    nr_rrc_going_to_IDLE(rrc, cause, rrc->RRCRelease);
-  }
+  NR_Release_Cause_t cause = OTHER;
+  nr_rrc_going_to_IDLE(rrc, cause, rrc->RRCRelease);
   asn1cFreeStruc(asn_DEF_NR_RRCRelease, rrc->RRCRelease);
 }
 
