@@ -276,7 +276,7 @@ pdusession_level_qos_parameter_t fill_qos(uint8_t qfi, const NGAP_QosFlowLevelQo
     /** For NonDynamic5QI, fiveQI is mandatory and indicates standardized or pre-configured 5QI
      * (5G QoS characteristics are not signaled, they are derived from the 5QI value) */
     // FiveQI is extensible (0..255, ...): a value beyond is not standardized, the flow is refused when added (0)
-    out_non_dyn->fiveQI = nonDyn->fiveQI <= MAX_FIVEQI ? nonDyn->fiveQI : 0;
+    out_non_dyn->fiveQI = nonDyn->fiveQI >= MIN_FIVEQI && nonDyn->fiveQI <= MAX_FIVEQI ? nonDyn->fiveQI : 0;
     // Extract priorityLevelQos if present (optional for NonDynamic5QI)
     if (nonDyn->priorityLevelQos != NULL) {
       out_non_dyn->qos_priority = calloc_or_fail(1, sizeof(*out_non_dyn->qos_priority));
@@ -291,7 +291,7 @@ pdusession_level_qos_parameter_t fill_qos(uint8_t qfi, const NGAP_QosFlowLevelQo
     /** Extract fiveQI if present (optional for Dynamic5QI)
      * For Dynamic5QI, fiveQI is optional and indicates dynamically assigned 5QI
      * (5G QoS characteristics are signaled as part of the QoS profile) */
-    if (dyn->fiveQI != NULL && *dyn->fiveQI <= MAX_FIVEQI) { // optional, and extensible: left out beyond 255
+    if (dyn->fiveQI != NULL && *dyn->fiveQI >= MIN_FIVEQI && *dyn->fiveQI <= MAX_FIVEQI) { // optional, and extensible: left out beyond 0..255
       out_dyn->fiveQI = calloc_or_fail(1, sizeof(*out_dyn->fiveQI));
       *out_dyn->fiveQI = *dyn->fiveQI;
     }
@@ -300,10 +300,12 @@ pdusession_level_qos_parameter_t fill_qos(uint8_t qfi, const NGAP_QosFlowLevelQo
     /** Extract packetDelayBudget (mandatory)
      * Note: Per 3GPP TS 38.413 §9.3.1.18, this IE is ignored if Extended Packet Delay Budget
      * is present in iE_Extensions. Extended Packet Delay Budget parsing is not yet implemented. */
-    out_dyn->packet_delay_budget = dyn->packetDelayBudget;
+    // extensible too, as the packet error rate: brought back into the range
+    out_dyn->packet_delay_budget = min(max(dyn->packetDelayBudget, MIN_PACKET_DELAY_BUDGET), MAX_PACKET_DELAY_BUDGET);
     // Extract packetErrorRate (mandatory)
-    out_dyn->per.scalar = dyn->packetErrorRate.pERScalar;
-    out_dyn->per.exponent = dyn->packetErrorRate.pERExponent;
+    const NGAP_PacketErrorRate_t *per = &dyn->packetErrorRate;
+    out_dyn->per.scalar = min(max(per->pERScalar, MIN_PACKET_ERROR_RATE_SCALAR), MAX_PACKET_ERROR_RATE_SCALAR);
+    out_dyn->per.exponent = min(max(per->pERExponent, MIN_PACKET_ERROR_RATE_EXPONENT), MAX_PACKET_ERROR_RATE_EXPONENT);
   } else {
     // choice-Extensions: not handled. Non-dynamic 5QI 0 is not standardized, so the flow is refused when added
     NGAP_ERROR("Unsupported QoS Characteristics present value: %d, QoS flow %d refused\n", qosChar->present, qfi);

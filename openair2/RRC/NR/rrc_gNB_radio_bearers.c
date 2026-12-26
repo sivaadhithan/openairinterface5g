@@ -93,12 +93,27 @@ nr_rrc_qos_t *add_qos(seq_arr_t *qos, const pdusession_level_qos_parameter_t *in
     return NULL;
   }
 
+  /* These values are extensible in NGAP and XnAP: bring what the peer sends back into the range F1AP and E1AP carry.
+   * An ARP priority out of range is the lowest priority. */
   nr_rrc_qos_t item = {.qos = *in};
+  int arp = in->arp.priority_level;
+  if (arp < MIN_QOS_ARP_PRIORITY_LEVEL || arp > MAX_QOS_ARP_PRIORITY_LEVEL)
+    item.qos.arp.priority_level = MAX_QOS_ARP_PRIORITY_LEVEL;
+  if (in->fiveQI_type == DYNAMIC) {
+    dynamic_5qi_t *dyn = &item.qos.qos_characteristics.dynamic;
+    dyn->qos_priority = min(max(dyn->qos_priority, MIN_QOS_PRIORITY_LEVEL), MAX_QOS_PRIORITY_LEVEL);
+    dyn->packet_delay_budget = min(dyn->packet_delay_budget, MAX_PACKET_DELAY_BUDGET);
+    dyn->per.scalar = min(dyn->per.scalar, MAX_PACKET_ERROR_RATE_SCALAR);
+    dyn->per.exponent = min(dyn->per.exponent, MAX_PACKET_ERROR_RATE_EXPONENT);
+  }
   const dynamic_5qi_t *in_dyn = &in->qos_characteristics.dynamic;
   dynamic_5qi_t *out_dyn = &item.qos.qos_characteristics.dynamic;
   if (in->fiveQI_type == DYNAMIC && in_dyn->fiveQI != NULL) {
-    out_dyn->fiveQI = calloc_or_fail(1, sizeof(*out_dyn->fiveQI));
-    *out_dyn->fiveQI = *in_dyn->fiveQI;
+    out_dyn->fiveQI = NULL; // optional: the QoS characteristics are enough without it
+    if (*in_dyn->fiveQI <= MAX_FIVEQI) {
+      out_dyn->fiveQI = calloc_or_fail(1, sizeof(*out_dyn->fiveQI));
+      *out_dyn->fiveQI = *in_dyn->fiveQI;
+    }
   }
   const non_dynamic_5qi_t *in_non_dyn = &in->qos_characteristics.non_dynamic;
   non_dynamic_5qi_t *out_non_dyn = &item.qos.qos_characteristics.non_dynamic;
@@ -417,7 +432,6 @@ static const qos_resource_type_t five_qi_resource_type[MAX_STANDARDIZED_FIVEQI +
  * @return true if 5QI is standardized value (1-9, 65-90), false otherwise */
 bool is_5qi_standardized(uint16_t five_qi)
 {
-  DevAssert(five_qi <= MAX_FIVEQI);
   // TS 23.501 Table 5.7.4-1: standardized 5QI values
   return (five_qi >= 1 && five_qi <= 10) || // GBR / Non-GBR
          (five_qi >= 65 && five_qi <= 67) || // GBR
@@ -432,7 +446,6 @@ bool is_5qi_standardized(uint16_t five_qi)
  * @return true if 5QI is a Non-GBR resource type, false otherwise */
 bool nr_rrc_is_non_gbr_fiveqi(uint16_t five_qi)
 {
-  DevAssert(five_qi <= MAX_FIVEQI);
   if (!is_5qi_standardized(five_qi))
     return false;
   return five_qi_resource_type[five_qi] == QOS_RESOURCE_TYPE_NON_GBR;

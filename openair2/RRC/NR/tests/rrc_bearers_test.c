@@ -184,6 +184,17 @@ static void test_rrc_qos(void)
   AssertFatal(rm_qos(&pdu70->param.qos, dyn_qfi), "rm_qos (dynamic) failed");
   AssertFatal(find_qos(&pdu70->param.qos, dyn_qfi) == NULL, "dynamic QoS flow still present after remove");
 
+  // the 5QI is extensible in NGAP and XnAP: above 255, a non-dynamic one is refused, a dynamic one (optional) is left out
+  uint16_t big_fiveqi = 256;
+  pdusession_level_qos_parameter_t big_param = {.qfi = dyn_qfi, .fiveQI_type = NON_DYNAMIC};
+  big_param.qos_characteristics.non_dynamic.fiveQI = big_fiveqi;
+  AssertFatal(add_qos(&pdu70->param.qos, &big_param) == NULL, "5QI 256 accepted");
+  big_param = dyn_param;
+  big_param.qos_characteristics.dynamic.fiveQI = &big_fiveqi;
+  nr_rrc_qos_t *big_added = add_qos(&pdu70->param.qos, &big_param);
+  AssertFatal(big_added && big_added->qos.qos_characteristics.dynamic.fiveQI == NULL, "dynamic 5QI 256 kept");
+  AssertFatal(rm_qos(&pdu70->param.qos, dyn_qfi), "rm_qos (dynamic, 5QI 256) failed");
+
   // Test multiple QoS flows
   LOG_I(NR_RRC, "Testing multiple QoS flows\n");
   const int qf5 = 5, qf6 = 6;
