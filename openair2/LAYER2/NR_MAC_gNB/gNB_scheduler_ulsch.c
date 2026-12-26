@@ -2998,11 +2998,15 @@ static int collect_ul_candidates(gNB_MAC_INST *mac,
       aperiodic_srs_scheduled = cand.sched_aperiodic.sched_srs > 0;
     } else
       memset(&cand.sched_aperiodic, 0, sizeof(cand.sched_aperiodic));
-    cand.sched_aperiodic.sched_csirep = verify_aperiodic_csi_report(cell,
-                                                                    UE->sc_info.csi_MeasConfig,
-                                                                    current_BWP->dci_format,
-                                                                    k2,
-                                                                    &sched_ctrl->aperiodic_csirep_trigger);
+    // the UE applies a reconfiguration some time after its HARQ ACK, possibly with other trigger states: no request until then
+    if (UE->reconfigCellGroup || nr_timer_is_active(&sched_ctrl->transm_interrupt))
+      cand.sched_aperiodic.sched_csirep = 0;
+    else
+      cand.sched_aperiodic.sched_csirep = verify_aperiodic_csi_report(cell,
+                                                                      UE->sc_info.csi_MeasConfig,
+                                                                      current_BWP->dci_format,
+                                                                      k2,
+                                                                      &sched_ctrl->aperiodic_csirep_trigger);
     cand.retx_harq_pid = -1;
     cand.sched_long_inactivity = long_inactivity;
     cand.pending_bytes = B;
