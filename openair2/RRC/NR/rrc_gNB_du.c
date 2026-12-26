@@ -35,6 +35,8 @@
 #include "lib/f1ap_interface_management.h"
 #include "lib/f1ap_paging.h"
 #include "rrc_gNB_NGAP.h"
+#include "rrc_gNB_XNAP.h"
+#include "openair2/XNAP/xnap_ids.h"
 #include "rrc_gNB_UE_context.h"
 #include "rrc_messages_types.h"
 #include "s1ap_messages_types.h"
@@ -812,6 +814,8 @@ void rrc_gNB_process_f1_setup_req(f1ap_setup_req_t *req, sctp_assoc_t assoc_id)
       FOR_EACH_SEQ_ARR (nr_SIBs_t *, sib, sibs) {
         switch (sib->SIB_type) {
           case NR_SIB_2: {
+            if (get_ssb_arfcn(new) < 0) // no usable MeasurementTimingConfiguration from the DU
+              break;
             NR_SSB_MTC_t *ssbmtc = get_ssb_mtc(new->mtc);
             NR_SIB2_t *sib2 = get_sib2_from_cfg(&rrc->sib2_config, ssbmtc);
             byte_array_t enc = do_SIB2_NR(sib2);
@@ -903,9 +907,6 @@ static int invalidate_du_connections(gNB_RRC_INST *rrc, sctp_assoc_t assoc_id)
   RB_FOREACH(ue_context_p, rrc_nr_ue_tree_s, &rrc->rrc_ue_head) {
     gNB_RRC_UE_t *UE = &ue_context_p->ue_context;
     uint32_t ue_id = UE->rrc_ue_id;
-    if (UE->ho_context != NULL)
-      LOG_W(NR_RRC, "DU disconnected while handover for UE %d active\n", ue_id);
-
     // Remove SCells from this DU for this UE
     rrc_remove_ue_scells_from_du(UE, assoc_id);
 
@@ -999,6 +1000,14 @@ static nr_rrc_cell_container_t *update_cell_info(gNB_RRC_INST *rrc, const uint64
     nr_rrc_cell_container_t *existing = RB_INSERT(rrc_cell_tree, cells, cell);
     AssertFatal(existing == NULL, "Failed to insert cell %ld into tree\n", cell->info.cell_id);
     LOG_I(NR_RRC, "Updated cell_id from %ld to %ld\n", old_nci, cell->info.cell_id);
+    // the UEs refer to their serving cells by ID
+    rrc_gNB_ue_context_t *ue_context_p;
+    RB_FOREACH(ue_context_p, rrc_nr_ue_tree_s, &rrc->rrc_ue_head) {
+      FOR_EACH_SEQ_ARR (ue_serving_cell_t *, serving, &ue_context_p->ue_context.serving_cells) {
+        if (serving->nci == old_nci)
+          serving->nci = cell->info.cell_id;
+      }
+    }
   }
 
   return cell;
@@ -1123,6 +1132,49 @@ void rrc_gNB_process_f1_du_configuration_update(f1ap_gnb_du_configuration_update
   rrc->mac_rrc.gnb_du_configuration_update_acknowledge(assoc_id, &ack);
 }
 
+/** @brief End the handovers that use a cell of a lost DU, before this cell is freed */
+static void end_handovers_of_du(gNB_RRC_INST *rrc, sctp_assoc_t assoc_id)
+{
+  seq_arr_t incoming; // UEs coming from another gNB: ending their handover may remove them from the tree
+  seq_arr_init(&incoming, sizeof(rrc_gNB_ue_context_t *));
+  rrc_gNB_ue_context_t *ue_context_p;
+  RB_FOREACH(ue_context_p, rrc_nr_ue_tree_s, &rrc->rrc_ue_head) {
+    gNB_RRC_UE_t *UE = &ue_context_p->ue_context;
+    if (!UE->ho_context)
+      continue;
+    nr_ho_source_cu_t *source = UE->ho_context->source;
+    nr_ho_target_cu_t *target = UE->ho_context->target;
+    const bool source_lost = source && source->cell && source->cell->assoc_id == assoc_id;
+    const bool target_lost = target && target->cell && target->cell->assoc_id == assoc_id;
+    if (!source_lost && !target_lost)
+      continue;
+    LOG_W(NR_RRC, "UE %d: the %s DU of the handover is lost\n", UE->rrc_ue_id, source_lost ? "source" : "target");
+    if (!source) {
+      seq_arr_push_back(&incoming, &ue_context_p, sizeof(ue_context_p));
+      continue;
+    }
+    // F1 handover: release the context in the DU that is still there, unless it is the one serving the UE
+    if (target && !source_lost && target->applied)
+      target->ho_success(rrc, UE);
+    else if (target && !target_lost && !target->applied && target->du_ue_id != 0)
+      source->ho_cancel(rrc, UE, HO_CAUSE_UNSPECIFIED);
+    nr_rrc_finalize_ho(UE);
+  }
+
+  FOR_EACH_SEQ_ARR (rrc_gNB_ue_context_t **, it, &incoming) {
+    gNB_RRC_UE_t *UE = &(*it)->ue_context;
+    nr_ho_target_cu_t *target = UE->ho_context->target;
+    target->cell = NULL;
+    xn_ue_data_t xn_ue;
+    if (target->ho_failure && !target->applied)
+      target->ho_failure(rrc, UE->rrc_ue_id, HO_CAUSE_FAILURE_IN_TARGET);
+    else if (target->applied && xn_get_ue(XN_ROLE_TARGET, UE->rrc_ue_id, &xn_ue))
+      rrc_gNB_xn_ho_target_abort(rrc, UE, "DU lost");
+    /* else: the CU-UP has not answered yet, the handover fails then; or N2, the UE is released towards the AMF */
+  }
+  seq_arr_free(&incoming, NULL);
+}
+
 void rrc_CU_process_f1_lost_connection(gNB_RRC_INST *rrc, f1ap_lost_connection_t *lc, sctp_assoc_t assoc_id)
 {
   AssertFatal(assoc_id != 0, "illegal assoc_id == 0: should be -1 (monolithic) or >0 (split)\n");
@@ -1134,6 +1186,8 @@ void rrc_CU_process_f1_lost_connection(gNB_RRC_INST *rrc, f1ap_lost_connection_t
     LOG_W(NR_RRC, "no DU connected or not found for assoc_id %d: F1 Setup Failed?\n", assoc_id);
     return;
   }
+
+  end_handovers_of_du(rrc, assoc_id);
 
   // Clean up DU and associated cell resources
   rrc_cleanup_du(rrc, du);

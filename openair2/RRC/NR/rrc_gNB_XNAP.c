@@ -259,7 +259,20 @@ int rrc_gNB_process_XNAP_HANDOVER_REQUEST(gNB_RRC_INST *rrc, xnap_handover_req_t
     return -1;
   }
 
+  if (!req->ue_context.rrc_context.buf || req->ue_context.rrc_context.len == 0) {
+    LOG_E(NR_RRC, "Xn HandoverRequest: empty RRC context\n");
+    xnap_cause_t cause = {.type = XNAP_CAUSE_RADIO_NETWORK, .value = XNAP_CAUSE_RADIO_NETWORK_LAYER_UNSPECIFIED};
+    rrc_gNB_send_XNAP_HANDOVER_PREP_FAILURE(rrc, 0, req->t_ng_node_ue_xnap_id, cause);
+    return -1;
+  }
+
   rrc_gNB_ue_context_t *ue_ctx = rrc_gNB_create_ue_context(du->assoc_id, UINT16_MAX, rrc, UINT64_MAX, UINT32_MAX);
+  if (!ue_ctx) {
+    LOG_E(NR_RRC, "Xn HandoverRequest: no UE context available\n");
+    xnap_cause_t cause = {.type = XNAP_CAUSE_RADIO_NETWORK, .value = XNAP_CAUSE_RADIO_NETWORK_LAYER_UNSPECIFIED};
+    rrc_gNB_send_XNAP_HANDOVER_PREP_FAILURE(rrc, 0, req->t_ng_node_ue_xnap_id, cause);
+    return -1;
+  }
   gNB_RRC_UE_t *UE = &ue_ctx->ue_context;
 
   /* map the XnAP UE IDs of this handover to the new UE in XNAP */

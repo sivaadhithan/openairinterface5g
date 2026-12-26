@@ -198,7 +198,8 @@ static bool rrc_delay_transaction(instance_t instance, MessageDef *msg_p)
     return false; // nothing to delay
 
   gNB_RRC_UE_t *UE = &ue_context_p->ue_context;
-  bool delay = UE->delayed_action.ongoing_transaction && UE->delayed_action.max_delays > 0;
+  /* during a handover too: the target DU sets up the DRBs known when the handover started */
+  bool delay = UE->ho_context || (UE->delayed_action.ongoing_transaction && UE->delayed_action.max_delays > 0);
   /* Check if any PDU session action is ongoing. A transaction the UE never answers would delay the message for
      ever (re-armed every 10 ms until the UE is released): after MAX_DELAYS more delays it proceeds anyway. */
   if ((delay || transaction_ongoing(UE)) && UE->delayed_action.max_delays <= -MAX_DELAYS) {
@@ -1022,15 +1023,10 @@ byte_array_t rrc_gNB_encode_RRCReconfiguration(gNB_RRC_UE_t *UE, nr_rrc_reconfig
 /* Forward declaration */
 static void cuup_notify_reestablishment(gNB_RRC_INST *rrc, gNB_RRC_UE_t *ue_p);
 
-#define ASSERT_PDU_ACTION_SINGLE(action, expected)                    \
-  do {                                                                \
-    DevAssert((action) != RRC_REESTABLISH_COMPLETE);                  \
-    DevAssert((action) == RRC_ACTION_NONE || (action) == (expected)); \
-  } while (0)
-
 /** @brief Set xid for all PDU sessions and derive RRC transaction action from
  * session statuses. At most one active status (NEW, TOMODIFY, TORELEASE,
- * NOTIFYONRELEASE) or reestablishment.
+ * NOTIFYONRELEASE) or reestablishment: a second one, e.g. after a transaction
+ * the UE never answered, is logged and the first one drives the transaction.
  * Status vs procedures (F1AP UE Context Setup/Modification Response only):
  * - NEW: Initial Context Setup or PDU Session Resource Setup Request;
  *   E1 then F1 Setup/Modification.
@@ -1048,33 +1044,35 @@ static rrc_action_t rrc_gNB_action_from_pdusession_status(gNB_RRC_UE_t *ue_p,
 {
   rrc_action_t action = RRC_ACTION_NONE;
   FOR_EACH_SEQ_ARR (rrc_pdu_session_param_t *, item, &ue_p->pduSessions) {
+    rrc_action_t item_action = RRC_ACTION_NONE;
+    switch (item->status) {
+      case PDU_SESSION_STATUS_TOMODIFY:
+        item_action = RRC_PDUSESSION_MODIFY;
+        break;
+      case PDU_SESSION_STATUS_NEW:
+        item_action = RRC_PDUSESSION_ESTABLISH;
+        break;
+      case PDU_SESSION_STATUS_TORELEASE:
+        item_action = RRC_PDUSESSION_RELEASE;
+        break;
+      case PDU_SESSION_STATUS_NOTIFYONRELEASE:
+        item_action = RRC_PDUSESSION_RESOURCE_NOTIFY;
+        break;
+      default: /* ESTABLISHED and FAILED do not drive transaction action */
+        continue;
+    }
     /* Only sessions that participate in this transaction get the current xid. */
-    if (item->status != PDU_SESSION_STATUS_FAILED && item->status != PDU_SESSION_STATUS_ESTABLISHED) {
-      item->xid = params->transaction_id;
-    }
-    if (item->status == PDU_SESSION_STATUS_TOMODIFY) {
-      ASSERT_PDU_ACTION_SINGLE(action, RRC_PDUSESSION_MODIFY);
-      LOG_I(NR_RRC,
-            "UE %d: PDU Session Modify: status to TOMODIFY for PDU Session %d\n",
+    item->xid = params->transaction_id;
+    LOG_I(NR_RRC, "UE %d: PDU Session %d: action %d\n", ue_p->rrc_ue_id, item->param.pdusession_id, item_action);
+    if (action == RRC_ACTION_NONE)
+      action = item_action;
+    else if (action != item_action)
+      LOG_E(NR_RRC,
+            "UE %d: PDU Session %d: action %d together with action %d in one reconfiguration\n",
             ue_p->rrc_ue_id,
-            item->param.pdusession_id);
-      action = RRC_PDUSESSION_MODIFY;
-    } else if (item->status == PDU_SESSION_STATUS_NEW) {
-      ASSERT_PDU_ACTION_SINGLE(action, RRC_PDUSESSION_ESTABLISH);
-      LOG_I(NR_RRC, "PDU Session New: status to ESTABLISH for PDU Session %d \n", item->param.pdusession_id);
-      action = RRC_PDUSESSION_ESTABLISH;
-    } else if (item->status == PDU_SESSION_STATUS_TORELEASE) {
-      DevAssert(params->n_drb_rel > 0);
-      ASSERT_PDU_ACTION_SINGLE(action, RRC_PDUSESSION_RELEASE);
-      LOG_I(NR_RRC, "PDU Session Release: setting PDU Session status to TORELEASE for PDU Session %d\n", item->param.pdusession_id);
-      action = RRC_PDUSESSION_RELEASE;
-    } else if (item->status == PDU_SESSION_STATUS_NOTIFYONRELEASE) {
-      DevAssert(params->n_drb_rel > 0);
-      ASSERT_PDU_ACTION_SINGLE(action, RRC_PDUSESSION_RESOURCE_NOTIFY);
-      LOG_I(NR_RRC, "Released PDU Session %d to be notified (NOTIFYONRELEASE)\n", item->param.pdusession_id);
-      action = RRC_PDUSESSION_RESOURCE_NOTIFY;
-    }
-    /* ESTABLISHED and FAILED do not drive transaction action */
+            item->param.pdusession_id,
+            item_action,
+            action);
   }
   return action == RRC_ACTION_NONE && is_reestablishment ? RRC_REESTABLISH_COMPLETE : action;
 }
@@ -1689,7 +1687,6 @@ static void rrc_handle_RRCReestablishmentRequest(gNB_RRC_INST *rrc,
   f1_ue_data_t ue_data = cu_get_f1_ue_data(UE->rrc_ue_id);
 
   nr_ho_source_cu_t *source_ctx = UE->ho_context ? UE->ho_context->source : NULL;
-  DevAssert(!source_ctx || source_ctx->cell != NULL);
   const nr_rrc_cell_container_t *source_cell = source_ctx ? source_ctx->cell : NULL;
   bool ho_reestab_on_source = source_cell && current_cell->info.cell_id == source_cell->info.cell_id;
 
@@ -1720,6 +1717,25 @@ static void rrc_handle_RRCReestablishmentRequest(gNB_RRC_INST *rrc,
     if (assoc_id != ue_data.du_assoc_id) {
       /* Different DU scenario - physCellId differs because UE is re-establishing on a different DU.
        * Re-establishment is allowed, UE Context Setup will be triggered at RRCReestablishmentComplete. */
+      nr_ho_target_cu_t *target_ctx = UE->ho_context ? UE->ho_context->target : NULL;
+      if (UE->ho_context && (!source_ctx || (target_ctx && target_ctx->du_ue_id == 0))) {
+        LOG_E(NR_RRC, "UE %d: re-establishment on another DU before the end of the handover, fallback to RRC setup\n", UE->rrc_ue_id);
+        goto fallback_rrc_setup;
+      }
+      if (source_ctx) {
+        /* the UE went to a third DU during a handover: end it. In an F1 handover the UE has a context in two DUs:
+         * the one ue_data gives is released below, the other one here */
+        for (int i = 0; i < NR_RRC_TRANSACTION_IDENTIFIER_NUMBER; ++i) {
+          if (UE->xids[i] == RRC_DEDICATED_RECONF)
+            rrc_end_transaction(UE, i);
+        }
+        if (target_ctx && target_ctx->applied)
+          target_ctx->ho_success(rrc, UE);
+        else
+          source_ctx->ho_cancel(rrc, UE, HO_CAUSE_RADIO_INTERFACE_FAILURE);
+        nr_rrc_finalize_ho(UE);
+      }
+
       // Store original du_assoc_id and du_ue_id for immediate release
       const sctp_assoc_t old_du_assoc_id = ue_data.du_assoc_id;
       const uint32_t old_du_ue_id = ue_data.secondary_ue;
@@ -2671,7 +2687,7 @@ static DRB_nGRAN_to_mod_t fill_e1_bearer_modif_from_f1(const f1ap_drb_setup_t *d
 {
   DRB_nGRAN_to_mod_t drb_e1 = {0};
   drb_e1.id = drb_f1->id;
-  drb_e1.numDlUpParam = drb_f1->up_dl_tnl_len;
+  drb_e1.numDlUpParam = 1; // only the first tunnel is used
   drb_e1.DlUpParamList[0].tl_info.tlAddress = drb_f1->up_dl_tnl[0].tl_address;
   drb_e1.DlUpParamList[0].tl_info.teId = drb_f1->up_dl_tnl[0].teid;
   return drb_e1;
@@ -2693,12 +2709,23 @@ void store_du_f1u_tunnel(const f1ap_drb_setup_t *drbs, int n, gNB_RRC_UE_t *ue)
 {
   for (int i = 0; i < n; i++) {
     const f1ap_drb_setup_t *drb_f1 = &drbs[i];
-    AssertFatal(drb_f1->up_dl_tnl_len == 1, "can handle only one UP param\n");
-    AssertFatal(drb_f1->id > 0 && drb_f1->id <= MAX_DRBS_PER_UE, "illegal DRB ID %d\n", drb_f1->id);
     drb_t *drb = get_drb(&ue->drbs, drb_f1->id);
-    DevAssert(drb);
+    DevAssert(drb); // du_drbs_are_valid() was called before
     drb->du_tunnel_config = f1u_gtp_update(drb_f1->up_dl_tnl[0].teid, drb_f1->up_dl_tnl[0].tl_address);
   }
+}
+
+/** @brief Check the DRBs of a DU: each one is known, and has an F1-U tunnel (the first one is used) */
+bool du_drbs_are_valid(const f1ap_drb_setup_t *drbs, int n, gNB_RRC_UE_t *ue)
+{
+  for (int i = 0; i < n; i++) {
+    const int id = drbs[i].id;
+    if (drbs[i].up_dl_tnl_len < 1 || id < 1 || id > MAX_DRBS_PER_UE || !get_drb(&ue->drbs, id)) {
+      LOG_E(NR_RRC, "UE %d: DRB %d of the DU is unknown or without tunnel\n", ue->rrc_ue_id, id);
+      return false;
+    }
+  }
+  return true;
 }
 
 static DRB_nGRAN_to_mod_t get_e1_drb_mod_pdcp_status(const drb_t *drb,
@@ -2763,7 +2790,8 @@ static void e1_request_pdcp_status(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE)
       .gNB_cu_up_ue_id = UE->rrc_ue_id,
   };
   uint16_t num_pdu_sessions = seq_arr_size(&UE->pduSessions);
-  DevAssert(num_pdu_sessions > 0);
+  if (num_pdu_sessions == 0) // the last one was released during the handover
+    return;
   req.pduSessionMod = calloc_or_fail(num_pdu_sessions, sizeof(*req.pduSessionMod));
 
   FOR_EACH_SEQ_ARR(drb_t *, drb, &UE->drbs) {
@@ -2821,7 +2849,11 @@ static NR_MeasGapConfig_t *get_meas_gap_config(const f1ap_du_to_cu_rrc_info_t *d
                                                  (void **)&measGapConfig,
                                                  (uint8_t *)du_to_cu_rrc_info->meas_gap_config->buf,
                                                  du_to_cu_rrc_info->meas_gap_config->len);
-  AssertFatal(dec_rval.code == RC_OK && dec_rval.consumed > 0, "measGapConfig decode error\n");
+  if (dec_rval.code != RC_OK || dec_rval.consumed == 0) {
+    LOG_E(NR_RRC, "measGapConfig decode error, ignored\n");
+    ASN_STRUCT_FREE(asn_DEF_NR_MeasGapConfig, measGapConfig);
+    return NULL;
+  }
   return measGapConfig;
 }
 
@@ -2863,7 +2895,33 @@ static bool rrc_detect_reestablishment(const byte_array_t *cgc)
   return is_reestablishment;
 }
 
-/** @brief The DU could not create the UE context (e.g. its cell is full): undo what waited for it */
+/** @brief The UE context in the DU or the bearers in the CU-UP could not be set up: undo what waited for it */
+static void rrc_ue_setup_failed(gNB_RRC_INST *rrc, rrc_gNB_ue_context_t *ue_context_p)
+{
+  gNB_RRC_UE_t *UE = &ue_context_p->ue_context;
+  if (UE->ho_context && UE->ho_context->target) {
+    nr_ho_target_cu_t *target = UE->ho_context->target;
+    nr_ho_source_cu_t *source = UE->ho_context->source;
+    if (source) {
+      // F1 handover: the UE stays on the source, a context in the target DU is released
+      if (target->du_ue_id != 0)
+        source->ho_cancel(rrc, UE, HO_CAUSE_FAILURE_IN_TARGET);
+      nr_rrc_finalize_ho(UE);
+    } else if (target->ho_failure) {
+      // N2/Xn handover: the target gNB cannot take the UE
+      target->ho_failure(rrc, UE->rrc_ue_id, HO_CAUSE_FAILURE_IN_TARGET);
+    } else if (target->ho_trigger) {
+      // N2/Xn handover, E1 failed: without target cell the trigger only reports the failure
+      target->cell = NULL;
+      target->ho_trigger(rrc, UE);
+    }
+    return;
+  }
+  // initial context, re-establishment on another DU, new bearers: the UE cannot be served
+  ngap_cause_t cause = {.type = NGAP_CAUSE_RADIO_NETWORK, .value = NGAP_CAUSE_RADIO_NETWORK_RADIO_RESOURCES_NOT_AVAILABLE};
+  rrc_gNB_send_NGAP_UE_CONTEXT_RELEASE_REQ(rrc->module_id, ue_context_p, cause);
+}
+
 static void rrc_CU_process_ue_context_setup_failure(gNB_RRC_INST *rrc, const f1ap_ue_context_setup_failure_t *fail)
 {
   rrc_gNB_ue_context_t *ue_context_p = rrc_gNB_get_ue_context(rrc, fail->gNB_CU_ue_id);
@@ -2879,19 +2937,26 @@ static void rrc_CU_process_ue_context_setup_failure(gNB_RRC_INST *rrc, const f1a
     rrc_gnb_free_nrdc(UE);
     return;
   }
-  if (UE->ho_context && UE->ho_context->target) {
-    if (UE->ho_context->source) {
-      // F1 handover: the target DU has no context, the UE stays on the source
-      nr_rrc_finalize_ho(UE);
-    } else if (UE->ho_context->target->ho_failure) {
-      // N2/Xn handover: the target gNB cannot take the UE
-      UE->ho_context->target->ho_failure(rrc, UE->rrc_ue_id, HO_CAUSE_FAILURE_IN_TARGET);
-    }
-    return;
+  rrc_ue_setup_failed(rrc, ue_context_p);
+}
+
+/** @brief Check a UE Context Setup Response before anything is stored from it */
+static bool ue_context_setup_resp_is_valid(gNB_RRC_UE_t *UE, const f1ap_ue_context_setup_resp_t *resp)
+{
+  if (UE->ho_context && !resp->crnti) {
+    LOG_E(NR_RRC, "UE %d: no C-RNTI from the target DU\n", UE->rrc_ue_id);
+    return false;
   }
-  // initial context or re-establishment on another DU: the UE cannot be served
-  ngap_cause_t cause = {.type = NGAP_CAUSE_RADIO_NETWORK, .value = NGAP_CAUSE_RADIO_NETWORK_RADIO_RESOURCES_NOT_AVAILABLE};
-  rrc_gNB_send_NGAP_UE_CONTEXT_RELEASE_REQ(rrc->module_id, ue_context_p, cause);
+  if (resp->drbs_len == 0)
+    return true;
+  const int num_drb = seq_arr_size(&UE->drbs);
+  /* Note: we would ideally check that SRB2 is acked, but at least LiteOn DU
+   * seems buggy and does not ack, so simply check that locally we activated */
+  if (num_drb != resp->drbs_len || !UE->Srb[1].Active || !UE->Srb[2].Active) {
+    LOG_E(NR_RRC, "UE %d: %d DRBs set up in the DU, %d in the CU\n", UE->rrc_ue_id, resp->drbs_len, num_drb);
+    return false;
+  }
+  return du_drbs_are_valid(resp->drbs, resp->drbs_len, UE);
 }
 
 static void rrc_CU_process_ue_context_setup_response(MessageDef *msg_p, instance_t instance)
@@ -2909,14 +2974,36 @@ static void rrc_CU_process_ue_context_setup_response(MessageDef *msg_p, instance
   if (UE->nrdc && rrc_gnb_nrdc_wait_for_f1_context_setup_response(UE))
     return nrdc_rrc_CU_process_ue_context_setup_response(UE, rrc, resp);
 
+  nr_ho_target_cu_t *target = UE->ho_context ? UE->ho_context->target : NULL;
+  if (UE->ho_context && (!target || target->du_ue_id != 0)) {
+    LOG_E(NR_RRC, "UE %d: unexpected UE Context Setup Response during a handover, ignored\n", UE->rrc_ue_id);
+    return;
+  }
+  if (IS_SA_MODE(get_softmodem_params()) && !ue_context_setup_resp_is_valid(UE, resp)) {
+    if (target) {
+      target->du_ue_id = resp->gNB_DU_ue_id;
+      if (!UE->ho_context->source) { // the release of this UE goes to this DU UE ID
+        f1_ue_data_t ue_data = cu_get_f1_ue_data(UE->rrc_ue_id);
+        ue_data.secondary_ue = resp->gNB_DU_ue_id;
+        bool success = cu_update_f1_ue_data(UE->rrc_ue_id, &ue_data);
+        DevAssert(success);
+      }
+    }
+    rrc_ue_setup_failed(rrc, ue_context_p);
+    return;
+  }
+
   // Store the encoded CellGroupConfig for transparent forwarding
   byte_array_t *cgc = &resp->du_to_cu_rrc_info.cell_group_config;
   store_cgc(UE, cgc);
 
   // Process measurement gap config if present
   NR_MeasGapConfig_t *measGapConfig = get_meas_gap_config(&resp->du_to_cu_rrc_info);
-  if (measGapConfig) {
+  if (measGapConfig && UE->measConfig) {
+    ASN_STRUCT_FREE(asn_DEF_NR_MeasGapConfig, UE->measConfig->measGapConfig);
     UE->measConfig->measGapConfig = measGapConfig;
+  } else {
+    ASN_STRUCT_FREE(asn_DEF_NR_MeasGapConfig, measGapConfig);
   }
 
   if (!IS_SA_MODE(get_softmodem_params())) {
@@ -2942,12 +3029,6 @@ static void rrc_CU_process_ue_context_setup_response(MessageDef *msg_p, instance
   }
 
   if (resp->drbs_len > 0) {
-    int num_drb = seq_arr_size(&UE->drbs);
-    DevAssert(num_drb == 0 || num_drb == resp->drbs_len);
-
-    /* Note: we would ideally check that SRB2 is acked, but at least LiteOn DU
-     * seems buggy and does not ack, so simply check that locally we activated */
-    AssertFatal(UE->Srb[1].Active && UE->Srb[2].Active, "SRBs 1 and 2 must be active during DRB Establishment");
     store_du_f1u_tunnel(resp->drbs, resp->drbs_len, UE);
     if (UE->ho_context == NULL)
       e1_send_bearer_updates(rrc, UE, resp->drbs_len, resp->drbs);
@@ -2962,11 +3043,9 @@ static void rrc_CU_process_ue_context_setup_response(MessageDef *msg_p, instance
   } else {
     // case of handover
     // handling of "target CU" information
-    DevAssert(UE->ho_context->target != NULL);
-    DevAssert(resp->crnti != NULL);
-    UE->ho_context->target->du_ue_id = resp->gNB_DU_ue_id;
-    UE->ho_context->target->new_rnti = *resp->crnti;
-    UE->ho_context->target->ho_req_ack(rrc, UE);
+    target->du_ue_id = resp->gNB_DU_ue_id;
+    target->new_rnti = *resp->crnti;
+    target->ho_req_ack(rrc, UE);
   }
 }
 
@@ -3051,6 +3130,9 @@ static void rrc_delete_ue_data(gNB_RRC_UE_t *UE)
   if (UE->ho_context)
     nr_rrc_finalize_ho(UE);
   ASN_STRUCT_FREE(asn_DEF_NR_UE_NR_Capability, UE->UE_Capability_nr);
+  ASN_STRUCT_FREE(asn_DEF_NR_UE_MRDC_Capability, UE->UE_Capability_MRDC);
+  free(UE->initial_pdus);
+  free_byte_array(UE->nas_pdu);
   free_byte_array(UE->mcg);
   ASN_STRUCT_FREE(asn_DEF_NR_MeasResults, UE->measResults);
   FREE_AND_ZERO_BYTE_ARRAY(UE->ue_cap_buffer);
@@ -3207,6 +3289,11 @@ static void rrc_CU_process_ue_context_modification_response(MessageDef *msg_p, i
     return nrdc_scg_failure_context_modification_response(UE, rrc, resp);
 
   bool is_inter_cu_ho = UE->ho_context && UE->ho_context->source && !UE->ho_context->target;
+  if (!du_drbs_are_valid(resp->drbs, resp->drbs_len, UE)) {
+    ngap_cause_t cause = {.type = NGAP_CAUSE_RADIO_NETWORK, .value = NGAP_CAUSE_RADIO_NETWORK_RADIO_RESOURCES_NOT_AVAILABLE};
+    rrc_gNB_send_NGAP_UE_CONTEXT_RELEASE_REQ(instance, ue_context_p, cause);
+    return;
+  }
   if (resp->drbs_len > 0) { // DRB to setup
     store_du_f1u_tunnel(resp->drbs, resp->drbs_len, UE);
     e1_send_bearer_updates(rrc, UE, resp->drbs_len, resp->drbs);
@@ -3507,6 +3594,32 @@ static f1ap_drb_to_setup_t fill_f1_drb_to_be_setup(const gNB_RRC_INST *rrc,
   return drb;
 }
 
+/** @brief Check a DRB the CU-UP set up, before it is given to the DU: it is known, was not already in the same
+ * message (seen), and has known QoS flows. This also bounds the number of DRBs in the message. */
+static bool e1_drb_setup_is_valid(gNB_RRC_UE_t *UE, rrc_pdu_session_param_t *pdu, const DRB_nGRAN_setup_t *e1_drb, uint32_t *seen)
+{
+  const long id = e1_drb->id;
+  const drb_t *drb = id >= 1 && id <= MAX_DRBS_PER_UE ? get_drb(&UE->drbs, id) : NULL;
+  const int n_flows = e1_drb->numQosFlowSetup;
+  bool ok = drb && drb->pdusession_id == pdu->param.pdusession_id && !(*seen & (1U << (id - 1))) && n_flows > 0 && n_flows <= MAX_QOS_FLOWS;
+  for (int i = 0; ok && i < n_flows; i++)
+    ok = find_qos(&pdu->param.qos, e1_drb->qosFlows[i].qfi) != NULL;
+  if (ok)
+    *seen |= 1U << (id - 1);
+  else
+    LOG_E(NR_RRC, "UE %d: DRB %ld of the CU-UP does not match PDU session %d\n", UE->rrc_ue_id, id, pdu->param.pdusession_id);
+  return ok;
+}
+
+/** @brief Store the F1-U tunnel of the CU-UP. There is none in a monolithic gNB. */
+static void store_cuup_f1u_tunnel(drb_t *drb, const DRB_nGRAN_setup_t *e1_drb)
+{
+  if (e1_drb->numUpParam < 1)
+    return;
+  const UP_TL_information_t *tl_info = &e1_drb->UpParamList[0].tl_info; // the first one is used
+  drb->cuup_tunnel_config = f1u_gtp_update(tl_info->teId, tl_info->tlAddress);
+}
+
 /** @brief Helper function to process DRBs from a PDU session's DRB setup list */
 static int fill_f1_drbs_from_e1(const gNB_RRC_INST *rrc,
                                 gNB_RRC_UE_t *UE,
@@ -3645,6 +3758,17 @@ static void rrc_gNB_trigger_pdu_session_notify_on_release(gNB_RRC_INST *rrc,
   DevAssert(UE);
   DevAssert(rem || n_rem == 0);
 
+  FOR_EACH_SEQ_ARR (rrc_pdu_session_param_t *, session, &UE->pduSessions) {
+    if (session->status == PDU_SESSION_STATUS_NEW || session->status == PDU_SESSION_STATUS_TOMODIFY
+        || session->status == PDU_SESSION_STATUS_TORELEASE) {
+      /* one RRC transaction carries one action: with another PDU session procedure ongoing, start again from idle */
+      LOG_W(NR_RRC, "UE %u: PDU session lost in the core during another PDU session procedure, releasing the UE\n", UE->rrc_ue_id);
+      ngap_cause_t cause = {.type = NGAP_CAUSE_RADIO_NETWORK, .value = NGAP_CAUSE_RADIO_NETWORK_RELEASE_DUE_TO_NGRAN_GENERATED_REASON};
+      rrc_gNB_send_NGAP_UE_CONTEXT_RELEASE_REQ(rrc->module_id, rrc_gNB_get_ue_context(rrc, UE->rrc_ue_id), cause);
+      return;
+    }
+  }
+
   f1ap_drb_to_release_t f1_drbs_rel[MAX_DRBS_PER_UE] = {0};
   int n_f1_drbs_rel = 0;
 
@@ -3711,31 +3835,36 @@ static void rrc_gNB_process_e1_bearer_context_setup_resp(e1ap_bearer_setup_resp_
     return;
   }
 
+  if (UE->ho_context && UE->ho_context->target && UE->ho_context->target->ho_req_ack) {
+    LOG_E(NR_RRC, "UE %d: Bearer Context Setup Response while the target DU is prepared, ignored\n", UE->rrc_ue_id);
+    return;
+  }
+
+  uint32_t seen = 0;
+  bool valid = true;
+  for (int i = 0; valid && i < resp->numPDUSessions; i++) {
+    const pdu_session_setup_t *e1_pdu = &resp->pduSession[i];
+    rrc_pdu_session_param_t *rrc_pdu = find_pduSession(&UE->pduSessions, e1_pdu->id);
+    valid = rrc_pdu != NULL;
+    for (int j = 0; valid && j < e1_pdu->numDRBSetup; j++)
+      valid = e1_drb_setup_is_valid(UE, rrc_pdu, &e1_pdu->DRBnGRanList[j], &seen);
+  }
+  if (!valid || seen == 0) {
+    LOG_E(NR_RRC, "UE %d: the Bearer Context Setup Response does not match the request\n", UE->rrc_ue_id);
+    rrc_ue_setup_failed(rrc, ue_context_p);
+    return;
+  }
+
   // save the tunnel address for the PDU sessions
   for (int i = 0; i < resp->numPDUSessions; i++) {
     pdu_session_setup_t *e1_pdu = &resp->pduSession[i];
     rrc_pdu_session_param_t *rrc_pdu = find_pduSession(&UE->pduSessions, e1_pdu->id);
-    if (rrc_pdu == NULL) {
-      LOG_W(RRC, "E1: received setup for PDU session %ld, but has not been requested\n", e1_pdu->id);
-      continue;
-    }
     rrc_pdu->param.n3_outgoing = f1u_gtp_update(e1_pdu->tl_info.teId, e1_pdu->tl_info.tlAddress);
 
     // save the tunnel address for the DRBs
     for (int j = 0; j < e1_pdu->numDRBSetup; j++) {
       DRB_nGRAN_setup_t *drb_config = &e1_pdu->DRBnGRanList[j];
-      // numUpParam only relevant in F1, but not monolithic. It is what the CU-UP sends: the first one is used
-      if (drb_config->numUpParam < 1) {
-        LOG_E(RRC, "E1: DRB %ld without UP parameters\n", drb_config->id);
-        continue;
-      }
-      drb_t *drb = get_drb(&UE->drbs, drb_config->id);
-      if (!drb) {
-        LOG_E(RRC, "E1: DRB %ld not found for PDU session %ld\n", drb_config->id, e1_pdu->id);
-        continue;
-      }
-      UP_TL_information_t *tl_info = &drb_config->UpParamList[0].tl_info;
-      drb->cuup_tunnel_config = f1u_gtp_update(tl_info->teId, tl_info->tlAddress);
+      store_cuup_f1u_tunnel(get_drb(&UE->drbs, drb_config->id), drb_config);
     }
   }
 
@@ -3795,6 +3924,7 @@ void rrc_gNB_process_e1_bearer_context_modif_resp(const e1ap_bearer_modif_resp_t
   e1_pdcp_status_info_t pdcp_status[MAX_DRBS_PER_UE] = {0};
   bool do_reconfig = false;
   int mod_xid = -1;
+  uint32_t seen = 0;
 
   for (int i = 0; i < resp->numPDUSessionsMod; ++i) {
     const pdu_session_modif_t *pdu = &resp->pduSessionMod[i];
@@ -3814,8 +3944,7 @@ void rrc_gNB_process_e1_bearer_context_modif_resp(const e1ap_bearer_modif_resp_t
     /* Collect PDCP status for UL RAN Status Transfer */
     for (int j = 0; j < pdu->numDRBModified; j++) {
       const DRB_nGRAN_modified_t *drb_mod = &pdu->DRBnGRanModList[j];
-      if (drb_mod->pdcp_status) {
-        DevAssert(n_drb_mod < MAX_DRBS_PER_UE);
+      if (drb_mod->pdcp_status && n_drb_mod < MAX_DRBS_PER_UE) {
         drb_ids[n_drb_mod] = drb_mod->id;
         pdcp_status[n_drb_mod++] = *drb_mod->pdcp_status;
       }
@@ -3830,21 +3959,12 @@ void rrc_gNB_process_e1_bearer_context_modif_resp(const e1ap_bearer_modif_resp_t
       // New DRBs for this PDU session: save CU-UP tunnels and fill F1 DRB list
       for (int j = 0; j < pdu->numDRBSetup; j++) {
         const DRB_nGRAN_setup_t *drb_config = &pdu->DRBnGRanSetupList[j];
-        if (drb_config->numUpParam < 1) {
-          LOG_E(RRC, "E1: DRB %ld without UP parameters\n", drb_config->id);
+        if (!e1_drb_setup_is_valid(ue, pdu_session, drb_config, &seen))
           continue;
-        }
         drb_t *drb = get_drb(&ue->drbs, drb_config->id);
-        if (!drb) {
-          LOG_E(RRC, "E1: DRB %ld not found for PDU session %ld\n", drb_config->id, pdu->id);
-          continue;
-        }
-        const UP_TL_information_t *tl_info = &drb_config->UpParamList[0].tl_info;
-        drb->cuup_tunnel_config = f1u_gtp_update(tl_info->teId, tl_info->tlAddress);
+        store_cuup_f1u_tunnel(drb, drb_config);
 
         int nb_qos_flows = drb_config->numQosFlowSetup;
-        DevAssert(nb_qos_flows <= MAX_QOS_FLOWS);
-        AssertFatal(nb_qos_flows > 0, "must map at least one flow to a DRB\n");
         uint8_t qfis[MAX_QOS_FLOWS] = {0};
         for (int k = 0; k < nb_qos_flows; k++)
           qfis[k] = drb_config->qosFlows[k].qfi;
@@ -3864,8 +3984,8 @@ void rrc_gNB_process_e1_bearer_context_modif_resp(const e1ap_bearer_modif_resp_t
       // Collect DRBs to release for PDU sessions marked for release
     } else if (pdu_session->status == PDU_SESSION_STATUS_TORELEASE) {
       FOR_EACH_SEQ_ARR(drb_t *, drb, &ue->drbs) {
-        if (drb->pdusession_id == pdu->id) {
-          DevAssert(n_f1_drbs_rel < MAX_DRBS_PER_UE);
+        // the bound: the CU-UP may repeat a PDU session
+        if (drb->pdusession_id == pdu->id && n_f1_drbs_rel < MAX_DRBS_PER_UE) {
           f1_drbs_rel[n_f1_drbs_rel++].id = drb->drb_id;
         }
       }
@@ -3878,7 +3998,7 @@ void rrc_gNB_process_e1_bearer_context_modif_resp(const e1ap_bearer_modif_resp_t
   // Send the status transfer (N2: UL RAN Status Transfer, Xn: SN Status Transfer) if PDCP status is available
   if (n_drb_mod) {
     LOG_I(NR_RRC, "UE %d: received PDCP Status Info - send status transfer\n", resp->gNB_cu_cp_ue_id);
-    if (ue->ho_context && ue->ho_context->source)
+    if (ue->ho_context && ue->ho_context->source && ue->ho_context->source->ho_status_transfer)
       ue->ho_context->source->ho_status_transfer(rrc, ue, n_drb_mod, drb_ids, pdcp_status);
   }
 

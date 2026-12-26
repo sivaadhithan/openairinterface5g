@@ -217,24 +217,12 @@ static nrppa_trp_information_type_response_item_t f1ap2nrppa_trp_info_type_respo
       out.present = NRPPA_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_PRSCONFIGURATION;
       out.choice.prs_configuration = f1ap2nrppa_prs_configuration(&in->choice.prs_configuration);
       break;
-    case F1AP_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_SSBINFORMATION:
-      out.present = NRPPA_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_SSBINFORMATION;
-      AssertFatal(false, "TRP information type response item SSB Information unsupported\n");
-      break;
-    case F1AP_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_SFNINITIALISATIONTIME:
-      out.present = NRPPA_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_SFNINITIALISATIONTIME;
-      AssertFatal(false, "TRP information type response item SFN Initialization Time unsupported\n");
-      break;
-    case F1AP_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_SPATIALDIRECTIONINFORMATION:
-      out.present = NRPPA_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_SPATIALDIRECTIONINFORMATION;
-      AssertFatal(false, "TRP information type response item Spatial Direction Information unsupported\n");
-      break;
     case F1AP_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_GEOGRAPHICALCOORDINATES:
       out.present = NRPPA_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_GEOGRAPHICALCOORDINATES;
       out.choice.geographical_coordinates = f1ap2nrppa_geographical_coordinates(&in->choice.geographical_coordinates);
       break;
-    default:
-      AssertFatal(false, "received illegal trp information type response item %d\n", in->present);
+    default: // SSB information, SFN initialisation time, spatial direction: not handled, the caller leaves the item out
+      LOG_W(NR_RRC, "TRP information type response item %d not supported, left out\n", in->present);
       break;
   }
   return out;
@@ -1052,33 +1040,38 @@ void rrc_CU_process_trp_information_response(f1ap_trp_information_resp_t *f1ap_m
   nrppa_trp_information_resp_t *nrppa_msg = &NRPPA_TRP_INFORMATION_RESP(msg_resp);
   nrppa_msg->transaction_id = f1ap_msg->transaction_id;
 
-  uint32_t trp_info_item_length = f1ap_msg->trp_information_list.trp_information_item_length;
-  AssertFatal(trp_info_item_length > 0, "at least 1 TRP Information Item must be present\n");
-  nrppa_msg->trp_information_list.trp_information_item_length = trp_info_item_length;
-  nrppa_msg->trp_information_list.trp_information_item =
-      calloc_or_fail(trp_info_item_length, sizeof(*nrppa_msg->trp_information_list.trp_information_item));
+  const f1ap_trp_information_list_t *in_list = &f1ap_msg->trp_information_list;
+  nrppa_trp_information_list_t *out_list = &nrppa_msg->trp_information_list;
+  out_list->trp_information_item = calloc_or_fail(in_list->trp_information_item_length + 1, sizeof(*out_list->trp_information_item));
 
-  nrppa_trp_information_t *trp_information_item_nrppa = nrppa_msg->trp_information_list.trp_information_item;
-  f1ap_trp_information_t *trp_information_item_f1ap = f1ap_msg->trp_information_list.trp_information_item;
+  /* both lists have at least one element in NRPPa: a TRP without supported item is left out */
+  for (int i = 0; i < in_list->trp_information_item_length; i++) {
+    const f1ap_trp_information_t *in = &in_list->trp_information_item[i];
+    const f1ap_trp_information_type_response_list_t *in_items = &in->trp_information_type_response_list;
+    nrppa_trp_information_t *out = &out_list->trp_information_item[out_list->trp_information_item_length];
+    nrppa_trp_information_type_response_list_t *out_items = &out->trp_information_type_response_list;
 
-  for (int i = 0; i < trp_info_item_length; i++) {
-    uint8_t trp_info_type_resp_item_len =
-        trp_information_item_f1ap[i].trp_information_type_response_list.trp_information_type_response_item_length;
-    AssertFatal(trp_info_type_resp_item_len > 0, "at least 1 TRP Information type response Item must be present\n");
-
-    trp_information_item_nrppa[i].trp_id = trp_information_item_f1ap[i].trp_id;
-
-    nrppa_trp_information_type_response_list_t *trp_info_type_resp_list_nrppa =
-        &trp_information_item_nrppa[i].trp_information_type_response_list;
-    f1ap_trp_information_type_response_list_t *trp_info_type_resp_list_f1ap =
-        &trp_information_item_f1ap[i].trp_information_type_response_list;
-    trp_info_type_resp_list_nrppa->trp_information_type_response_item_length = trp_info_type_resp_item_len;
-    trp_info_type_resp_list_nrppa->trp_information_type_response_item =
-        calloc_or_fail(trp_info_type_resp_item_len, sizeof(*trp_info_type_resp_list_nrppa->trp_information_type_response_item));
-    for (int j = 0; j < trp_info_type_resp_item_len; j++) {
-      trp_info_type_resp_list_nrppa->trp_information_type_response_item[j] =
-          f1ap2nrppa_trp_info_type_response_item(&trp_info_type_resp_list_f1ap->trp_information_type_response_item[j]);
+    const int num_items = in_items->trp_information_type_response_item_length;
+    out_items->trp_information_type_response_item = calloc_or_fail(num_items + 1, sizeof(*out_items->trp_information_type_response_item));
+    for (int j = 0; j < num_items; j++) {
+      const nrppa_trp_information_type_response_item_t item =
+          f1ap2nrppa_trp_info_type_response_item(&in_items->trp_information_type_response_item[j]);
+      if (item.present != NRPPA_TRP_INFORMATION_TYPE_RESPONSE_ITEM_PR_NOTHING)
+        out_items->trp_information_type_response_item[out_items->trp_information_type_response_item_length++] = item;
     }
+    if (out_items->trp_information_type_response_item_length == 0) {
+      free_and_zero(out_items->trp_information_type_response_item);
+      continue;
+    }
+    out->trp_id = in->trp_id;
+    out_list->trp_information_item_length++;
+  }
+
+  if (out_list->trp_information_item_length == 0) {
+    LOG_E(NR_RRC, "TRP Information Response without supported item, nothing to send to the LMF\n");
+    free(out_list->trp_information_item);
+    itti_free(TASK_RRC_GNB, msg_resp);
+    return;
   }
 
   LOG_I(NR_RRC, "Sending NRPPA_TRP_INFORMATION_RESP to TASK_NRPPA\n");

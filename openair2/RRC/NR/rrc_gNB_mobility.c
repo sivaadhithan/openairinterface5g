@@ -173,7 +173,10 @@ static bool nr_initiate_handover(const gNB_RRC_INST *rrc,
 
   nr_handover_context_t *ho_ctx = ue->ho_context;
   const nr_rrc_cell_container_t *target_cell = ho_ctx->target->cell;
-  DevAssert(target_cell != NULL);
+  if (target_cell == NULL) {
+    LOG_E(NR_RRC, "UE %d: no target cell for the handover (DU lost or bearer setup failed)\n", ue->rrc_ue_id);
+    return false;
+  }
 
   // we will know target->{du_ue_id,new_rnti} once we have UE ctxt setup
   // response
@@ -588,7 +591,7 @@ static byte_array_t rrc_gNB_encode_HandoverCommand(gNB_RRC_UE_t *UE, gNB_RRC_INS
   *alg->integrityProtAlgorithm = UE->integrity_algorithm;
 
   // Mark source gNB's measurement configuration for removal in UE->measConfig
-  if (UE->ho_context->target->ue_ho_prep_info.len) {
+  if (UE->measConfig && UE->ho_context->target->ue_ho_prep_info.len) {
     fill_removal_lists_from_source_measConfig(UE->measConfig, UE->ho_context->target->ue_ho_prep_info);
   }
 
@@ -605,9 +608,11 @@ static byte_array_t rrc_gNB_encode_HandoverCommand(gNB_RRC_UE_t *UE, gNB_RRC_INS
   byte_array_t out = get_HandoverCommandMessage(&params);
 
   // Free remove lists in UE->measConfig
-  ASN_STRUCT_FREE(asn_DEF_NR_MeasIdToRemoveList, UE->measConfig->measIdToRemoveList);
-  ASN_STRUCT_FREE(asn_DEF_NR_ReportConfigToRemoveList, UE->measConfig->reportConfigToRemoveList);
-  ASN_STRUCT_FREE(asn_DEF_NR_MeasObjectToRemoveList, UE->measConfig->measObjectToRemoveList);
+  if (UE->measConfig) {
+    ASN_STRUCT_FREE(asn_DEF_NR_MeasIdToRemoveList, UE->measConfig->measIdToRemoveList);
+    ASN_STRUCT_FREE(asn_DEF_NR_ReportConfigToRemoveList, UE->measConfig->reportConfigToRemoveList);
+    ASN_STRUCT_FREE(asn_DEF_NR_MeasObjectToRemoveList, UE->measConfig->measObjectToRemoveList);
+  }
 
   free_RRCReconfiguration_params(params);
   return out;
@@ -758,7 +763,10 @@ void nr_rrc_trigger_n2_ho_target(gNB_RRC_INST *rrc, gNB_RRC_UE_t *ue)
   ho_success_t success = nr_rrc_n2_ho_complete;
   ho_failure_t failure = nr_rrc_n2_ho_failure;
 
-  nr_initiate_handover(rrc, ue, NULL, &ue->ho_context->target->ue_ho_prep_info, ack, success, NULL, failure);
+  if (!nr_initiate_handover(rrc, ue, NULL, &ue->ho_context->target->ue_ho_prep_info, ack, success, NULL, failure)) {
+    failure(rrc, ue->rrc_ue_id, HO_CAUSE_FAILURE_IN_TARGET);
+    return;
+  }
   FREE_AND_ZERO_BYTE_ARRAY(ue->ho_context->target->ue_ho_prep_info);
 
   NR_UE_NR_Capability_t *ue_cap = get_ue_nr_capability(ue->rnti, ue->ue_cap_buffer.buf, ue->ue_cap_buffer.len);

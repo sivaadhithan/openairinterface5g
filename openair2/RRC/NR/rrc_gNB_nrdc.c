@@ -931,7 +931,20 @@ void nrdc_rrc_CU_process_ue_context_setup_response(gNB_RRC_UE_t *ue, gNB_RRC_INS
   nrdc->secondary_du_ue_id = resp->gNB_DU_ue_id;
 
   /* modify GTP bearer endpoint */
-  AssertFatal(resp->drbs_len == 1, "bad setup response\n");
+  if (resp->drbs_len != 1 || !du_drbs_are_valid(resp->drbs, resp->drbs_len, ue)) {
+    LOG_E(NR_RRC, "UE %d: the SCG DU did not set up the bearer, the UE stays on the MCG\n", ue->rrc_ue_id);
+    f1ap_ue_context_rel_cmd_t cmd = {
+        .gNB_CU_ue_id = ue->rrc_ue_id,
+        .gNB_DU_ue_id = resp->gNB_DU_ue_id,
+        .cause = F1AP_CAUSE_RADIO_NETWORK,
+        .cause_value = 10, // 10 = F1AP_CauseRadioNetwork_normal_release
+    };
+    rrc->mac_rrc.ue_context_release_command(nrdc->du_assoc_id, &cmd);
+    /* kept until the UE is removed: the UE Context Release Complete of the SCG DU must not be taken for the one of the MCG */
+    nrdc->state = NRDC_DEACTIVATED;
+    nrdc->drb_id = -1;
+    return;
+  }
   store_du_f1u_tunnel(resp->drbs, resp->drbs_len, ue);
   e1_send_bearer_updates(rrc, ue, resp->drbs_len, resp->drbs);
 
@@ -1455,7 +1468,12 @@ void nrdc_scg_failure_context_modification_response(gNB_RRC_UE_t *ue, gNB_RRC_IN
   nrdc_ue_state_t *nrdc = ue->nrdc;
 
   /* modify GTP bearer endpoint */
-  AssertFatal(resp->drbs_len == 1, "bad scg failure context modification response\n");
+  if (resp->drbs_len != 1 || !du_drbs_are_valid(resp->drbs, resp->drbs_len, ue) || !resp->du_to_cu_rrc_info) {
+    LOG_E(NR_RRC, "UE %d: the MCG DU did not take the bearer of the SCG back, releasing the UE\n", ue->rrc_ue_id);
+    ngap_cause_t cause = {.type = NGAP_CAUSE_RADIO_NETWORK, .value = NGAP_CAUSE_RADIO_NETWORK_RADIO_RESOURCES_NOT_AVAILABLE};
+    rrc_gNB_send_NGAP_UE_CONTEXT_RELEASE_REQ(rrc->module_id, rrc_gNB_get_ue_context(rrc, ue->rrc_ue_id), cause);
+    return;
+  }
   store_du_f1u_tunnel(resp->drbs, resp->drbs_len, ue);
   e1_send_bearer_updates(rrc, ue, resp->drbs_len, resp->drbs);
 
