@@ -53,6 +53,9 @@ extern int get_currentchannels_type(const char *buf,
 #include <numeric>
 
 #define PORT 4043 // default TCP port for this simulator
+// bounds of the block header of a peer: antennas, and samples per antenna (more than 100 ms at 491.52 Msps)
+#define RFSIM_MAX_ANT 64
+#define RFSIM_MAX_BLOCK (1U << 26)
 #define sampleToByte(a, b) ((a) * (b) * sizeof(sample_t))
 #define byteToSample(a, b) ((a) / (sizeof(sample_t) * (b)))
 
@@ -357,10 +360,18 @@ static bool flushInput(rfsimulator_state_t *t, int timeout, bool first_time);
 
 static buffer_t *allocCirBuf(rfsimulator_state_t *bridge, int sock)
 {
-  uint64_t buff_index = bridge->next_buf++ % MAX_FD_RFSIMU;
-  buffer_t *ptr = &bridge->buf[buff_index];
-  bridge->nb_cnx++;
-  ptr->conn_sock = sock;
+  // the slots are taken in turn, but not the ones of the clients still connected
+  int tries = 0;
+  while (tries < MAX_FD_RFSIMU && bridge->buf[bridge->next_buf % MAX_FD_RFSIMU].conn_sock != -1) {
+    bridge->next_buf++;
+    tries++;
+  }
+  if (tries == MAX_FD_RFSIMU) {
+    LOG_E(HW, "%d clients connected, no room for another one\n", MAX_FD_RFSIMU);
+    close(sock);
+    return NULL;
+  }
+  buffer_t *ptr = &bridge->buf[bridge->next_buf++ % MAX_FD_RFSIMU];
   ptr->lastReceivedTS = 0;
   ptr->headerReceived = false;
   ptr->headerMode = true;
@@ -371,6 +382,7 @@ static buffer_t *allocCirBuf(rfsimulator_state_t *bridge, int sock)
   int sendbuff = SEND_BUFF_SIZE;
   if (setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sendbuff, sizeof(sendbuff)) != 0) {
     LOG_E(HW, "setsockopt(SO_SNDBUF) failed\n");
+    close(sock);
     return NULL;
   }
   /* a block of silence is a header only: without TCP_NODELAY, Nagle holds it until the previous segment is acknowledged,
@@ -378,6 +390,7 @@ static buffer_t *allocCirBuf(rfsimulator_state_t *bridge, int sock)
   int nodelay = 1;
   if (setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)) != 0) {
     LOG_E(HW, "setsockopt(TCP_NODELAY) failed\n");
+    close(sock);
     return NULL;
   }
   struct epoll_event ev = {};
@@ -385,6 +398,7 @@ static buffer_t *allocCirBuf(rfsimulator_state_t *bridge, int sock)
   ev.data.ptr = ptr;
   if (epoll_ctl(bridge->epollfd, EPOLL_CTL_ADD, sock, &ev) != 0) {
     LOG_E(HW, "epoll_ctl(EPOLL_CTL_ADD) failed\n");
+    close(sock);
     return NULL;
   }
 
@@ -395,7 +409,7 @@ static buffer_t *allocCirBuf(rfsimulator_state_t *bridge, int sock)
              sizeofArray(modelname),
              "rfsimu_channel_%s%d",
              (bridge->role == SIMU_ROLE_SERVER) ? "ue" : "enB",
-             (bridge->role == SIMU_ROLE_SERVER) ? bridge->nb_cnx - 1 : bridge->ru_id);
+             (bridge->role == SIMU_ROLE_SERVER) ? bridge->nb_cnx : bridge->ru_id);
     ptr->channel_model = find_channel_desc_fromname(modelname); // path_loss in dB
     if (!ptr->channel_model) {
       // Use legacy method to find channel model - this will use the same channel model for all clients
@@ -403,6 +417,7 @@ static buffer_t *allocCirBuf(rfsimulator_state_t *bridge, int sock)
       ptr->channel_model = find_channel_desc_fromname(legacy_model_name);
       if (!ptr->channel_model) {
         LOG_E(HW, "Channel model %s/%s not found, check config file\n", modelname, legacy_model_name);
+        close(sock);
         return NULL;
       }
     }
@@ -412,6 +427,9 @@ static buffer_t *allocCirBuf(rfsimulator_state_t *bridge, int sock)
     random_channel(ptr->channel_model, false);
     LOG_I(HW, "Random channel %s in rfsimulator activated\n", modelname);
   }
+  // the slot is taken only now, an error above leaves it free
+  ptr->conn_sock = sock;
+  bridge->nb_cnx++;
   return ptr;
 }
 
@@ -1252,12 +1270,17 @@ static bool add_client(rfsimulator_state_t *t)
   return true;
 }
 
-static void process_recv_header(buffer_t *b, bool first_time)
+/* returns false if the header is not one a peer can send: the connection cannot be used any more */
+static bool process_recv_header(buffer_t *b, bool first_time)
 {
+  if (b->th.nbAnt == 0 || b->th.nbAnt > RFSIM_MAX_ANT || b->th.size > RFSIM_MAX_BLOCK) {
+    LOG_E(HW, "invalid block header: %u antennas, %u samples\n", b->th.nbAnt, b->th.size);
+    return false;
+  }
   b->headerMode = false; // We got the header
   b->headerReceived = true;
-  AssertFatal(b->th.nbAnt != 0, "Number of antennas not set\n");
-  if (b->nbAnt != b->th.nbAnt) {
+  // the largest number: blocks with more antennas than the last one can still be in the queue
+  if (b->nbAnt < b->th.nbAnt) {
     LOG_A(HW, "RFsim: Number of antennas changed from %d to %d\n", b->nbAnt, b->th.nbAnt);
     b->nbAnt = b->th.nbAnt;
   }
@@ -1283,7 +1306,7 @@ static void process_recv_header(buffer_t *b, bool first_time)
   b->packet_ptr->header = b->th;
   b->transferPtr = b->packet_ptr->payload;
   b->remainToTransfer = payload_sz + gains_payload_size;
-  return;
+  return true;
 }
 
 static void c16_scale_adds(const c16_t *in, float gain, c16_t *out, int n);
@@ -1394,9 +1417,10 @@ static bool flushInput(rfsimulator_state_t *t, int timeout, bool first_time)
     b->remainToTransfer -= sz;
     b->transferPtr += sz;
     if (b->remainToTransfer == 0) {
-      if (b->headerMode)
-        process_recv_header(b, first_time);
-      else {
+      if (b->headerMode) {
+        if (!process_recv_header(b, first_time))
+          socketError(t, b);
+      } else {
         LOG_D(HW, "UEsock: %d Completed block reception: %ld\n", b->conn_sock, b->lastReceivedTS);
         b->headerMode = true;
         b->transferPtr = (char *)&b->th;
