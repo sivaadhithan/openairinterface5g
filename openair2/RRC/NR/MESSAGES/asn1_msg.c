@@ -1353,7 +1353,10 @@ void fill_removal_lists_from_source_measConfig(NR_MeasConfig_t *currentMC, byte_
 
   /* Decodes the RRCReconfiguration message within the HandoverPreparationInformation
      and extract the measConfig provided by the source gNB */
-  if (!hpi->criticalExtensions.choice.c1->choice.handoverPreparationInformation->sourceConfig) {
+  if (hpi->criticalExtensions.present != NR_HandoverPreparationInformation__criticalExtensions_PR_c1
+      || hpi->criticalExtensions.choice.c1->present
+             != NR_HandoverPreparationInformation__criticalExtensions__c1_PR_handoverPreparationInformation
+      || !hpi->criticalExtensions.choice.c1->choice.handoverPreparationInformation->sourceConfig) {
     LOG_W(NR_RRC, "Missing sourceConfig: in source gNB rrcReconfiguration\n");
     ASN_STRUCT_FREE(asn_DEF_NR_HandoverPreparationInformation, hpi);
     return;
@@ -1371,7 +1374,8 @@ void fill_removal_lists_from_source_measConfig(NR_MeasConfig_t *currentMC, byte_
     return;
   }
 
-  if (rrcReconf->criticalExtensions.choice.rrcReconfiguration->measConfig == NULL) {
+  if (rrcReconf->criticalExtensions.present != NR_RRCReconfiguration__criticalExtensions_PR_rrcReconfiguration
+      || rrcReconf->criticalExtensions.choice.rrcReconfiguration->measConfig == NULL) {
     ASN_STRUCT_FREE(asn_DEF_NR_HandoverPreparationInformation, hpi);
     ASN_STRUCT_FREE(asn_DEF_NR_RRCReconfiguration, rrcReconf);
     return;
@@ -1381,7 +1385,7 @@ void fill_removal_lists_from_source_measConfig(NR_MeasConfig_t *currentMC, byte_
 
   /* Add measurement objects, report configurations, and measurement IDs
      to the UE's measConfig removal lists, and update UE->measConfig */
-  if (sourceMC->measObjectToAddModList->list.count > 0) {
+  if (sourceMC->measObjectToAddModList && sourceMC->measObjectToAddModList->list.count > 0) {
     currentMC->measObjectToRemoveList = calloc_or_fail(1, sizeof(*currentMC->measObjectToRemoveList));
     for (int i = 0; i < sourceMC->measObjectToAddModList->list.count; i++) {
       NR_MeasObjectId_t *measObjId = calloc_or_fail(1, sizeof(NR_MeasObjectId_t));
@@ -1390,7 +1394,7 @@ void fill_removal_lists_from_source_measConfig(NR_MeasConfig_t *currentMC, byte_
     }
   }
 
-  if (sourceMC->reportConfigToAddModList->list.count > 0) {
+  if (sourceMC->reportConfigToAddModList && sourceMC->reportConfigToAddModList->list.count > 0) {
     currentMC->reportConfigToRemoveList = calloc_or_fail(1, sizeof(*currentMC->reportConfigToRemoveList));
     for (int i = 0; i < sourceMC->reportConfigToAddModList->list.count; i++) {
       NR_ReportConfigId_t *reportConfigId = calloc_or_fail(1, sizeof(NR_ReportConfigId_t));
@@ -1399,7 +1403,7 @@ void fill_removal_lists_from_source_measConfig(NR_MeasConfig_t *currentMC, byte_
     }
   }
 
-  if (sourceMC->measIdToAddModList->list.count > 0) {
+  if (sourceMC->measIdToAddModList && sourceMC->measIdToAddModList->list.count > 0) {
     currentMC->measIdToRemoveList = calloc_or_fail(1, sizeof(*currentMC->measIdToRemoveList));
     for (int i = 0; i < sourceMC->measIdToAddModList->list.count; i++) {
       NR_MeasId_t *measId = calloc_or_fail(1, sizeof(NR_MeasId_t));

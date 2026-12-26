@@ -231,6 +231,31 @@ static NR_RLC_BearerConfig_t *get_bearerconfig_from_srb(const f1ap_srb_to_setup_
   return get_SRB_RLC_BearerConfig(get_lcid_from_srbid(srb->id), priority, bucket, rlc_config);
 }
 
+/** @brief index of the bearer of this LCID in the rlc-BearerToAddModList, -1 if there is none */
+static int find_rlc_bearer(const NR_CellGroupConfig_t *cellGroupConfig, long lcid)
+{
+  const struct NR_CellGroupConfig__rlc_BearerToAddModList *addmod = cellGroupConfig->rlc_BearerToAddModList;
+  for (int i = 0; addmod && i < addmod->list.count; i++)
+    if (addmod->list.array[i]->logicalChannelIdentity == lcid)
+      return i;
+  return -1;
+}
+
+/** @brief add a bearer to the rlc-BearerToAddModList, in place of the one with the same LCID if any */
+static void set_rlc_bearer(NR_CellGroupConfig_t *cellGroupConfig, NR_RLC_BearerConfig_t *bearer)
+{
+  if (!cellGroupConfig->rlc_BearerToAddModList)
+    cellGroupConfig->rlc_BearerToAddModList = calloc_or_fail(1, sizeof(*cellGroupConfig->rlc_BearerToAddModList));
+  const int idx = find_rlc_bearer(cellGroupConfig, bearer->logicalChannelIdentity);
+  if (idx >= 0) {
+    ASN_STRUCT_FREE(asn_DEF_NR_RLC_BearerConfig, cellGroupConfig->rlc_BearerToAddModList->list.array[idx]);
+    cellGroupConfig->rlc_BearerToAddModList->list.array[idx] = bearer;
+  } else {
+    int ret = ASN_SEQUENCE_ADD(&cellGroupConfig->rlc_BearerToAddModList->list, bearer);
+    DevAssert(ret == 0);
+  }
+}
+
 static int handle_ue_context_srbs_setup(NR_UE_info_t *UE,
                                         int srbs_len,
                                         const f1ap_srb_to_setup_t *req_srbs,
@@ -242,8 +267,13 @@ static int handle_ue_context_srbs_setup(NR_UE_info_t *UE,
 
   *resp_srbs = calloc(srbs_len, sizeof(**resp_srbs));
   AssertFatal(*resp_srbs != NULL, "out of memory\n");
+  int num_srbs = 0;
   for (int i = 0; i < srbs_len; i++) {
     const f1ap_srb_to_setup_t *srb = &req_srbs[i];
+    if (srb->id < 1 || srb->id > 3) {
+      LOG_E(NR_MAC, "UE %04x: ignoring the setup of SRB %d\n", UE->rnti, srb->id);
+      continue;
+    }
     NR_RLC_BearerConfig_t *rlc_BearerConfig = get_bearerconfig_from_srb(srb, rlc_config);
     nr_rlc_add_srb(UE->rnti, srb->id, rlc_BearerConfig);
 
@@ -251,29 +281,19 @@ static int handle_ue_context_srbs_setup(NR_UE_info_t *UE,
     nr_lc_config_t c = {.lcid = rlc_BearerConfig->logicalChannelIdentity, .priority = priority};
     nr_mac_add_lcid(&UE->UE_sched_ctrl, &c);
 
-    (*resp_srbs)[i].id = srb->id;
-    (*resp_srbs)[i].lcid = c.lcid;
+    (*resp_srbs)[num_srbs].id = srb->id;
+    (*resp_srbs)[num_srbs].lcid = c.lcid;
+    num_srbs++;
 
-    if (rlc_BearerConfig->logicalChannelIdentity == 1) {
-      // CU asks to add SRB1: when creating a cellGroupConfig, we always add it
-      // (see get_initial_cellGroupConfig())
-      // but it is removed from the CellGroup of a re-established UE: add it when it is not there
-      const struct NR_CellGroupConfig__rlc_BearerToAddModList *addmod = cellGroupConfig->rlc_BearerToAddModList;
-      bool has_srb1 = false;
-      for (int b = 0; b < addmod->list.count; b++)
-        has_srb1 |= addmod->list.array[b]->logicalChannelIdentity == 1;
-      if (has_srb1) {
-        ASN_STRUCT_FREE(asn_DEF_NR_RLC_BearerConfig, rlc_BearerConfig);
-      } else {
-        int ret = ASN_SEQUENCE_ADD(&cellGroupConfig->rlc_BearerToAddModList->list, rlc_BearerConfig);
-        DevAssert(ret == 0);
-      }
-    } else {
-      int ret = ASN_SEQUENCE_ADD(&cellGroupConfig->rlc_BearerToAddModList->list, rlc_BearerConfig);
-      DevAssert(ret == 0);
-    }
+    // CU asks to add SRB1: when creating a cellGroupConfig, we always add it
+    // (see get_initial_cellGroupConfig())
+    // but it is removed from the CellGroup of a re-established UE: add it when it is not there
+    if (c.lcid == 1 && find_rlc_bearer(cellGroupConfig, 1) >= 0)
+      ASN_STRUCT_FREE(asn_DEF_NR_RLC_BearerConfig, rlc_BearerConfig);
+    else
+      set_rlc_bearer(cellGroupConfig, rlc_BearerConfig);
   }
-  return srbs_len;
+  return num_srbs;
 }
 
 static NR_RLC_BearerConfig_t *get_bearerconfig_from_drb(const f1ap_drb_to_setup_t *drb,
@@ -326,17 +346,23 @@ int handle_ue_context_drbs_setup(NR_UE_info_t *UE,
    * ue_context_*_response() */
   *resp_drbs = calloc(drbs_len, sizeof(**resp_drbs));
   AssertFatal(*resp_drbs != NULL, "out of memory\n");
+  int num_drbs = 0;
   for (int i = 0; i < drbs_len; i++) {
     const f1ap_drb_to_setup_t *drb = &req_drbs[i];
-    AssertFatal(drb->qos_choice == F1AP_QOS_CHOICE_NR, "only NR QoS supported\n");
-    f1ap_drb_setup_t *resp_drb = &(*resp_drbs)[i];
+    // the LCID of a DRB is its ID + 3, at most 32
+    if (drb->qos_choice != F1AP_QOS_CHOICE_NR || drb->id < 1 || get_lcid_from_drbid(drb->id) > 32 || drb->up_ul_tnl_len < 1) {
+      LOG_E(NR_MAC, "UE %04x: cannot set up DRB %d, ignoring it\n", UE->rnti, drb->id);
+      continue;
+    }
+    f1ap_drb_setup_t *resp_drb = &(*resp_drbs)[num_drbs++];
     NR_RLC_BearerConfig_t *rlc_BearerConfig = get_bearerconfig_from_drb(drb, rlc_config);
-    if (UE->capability && UE->capability->rlc_Parameters && UE->capability->rlc_Parameters->ext2
+    AssertFatal(rlc_BearerConfig->rlc_Config, "We expect rlc-Config to be always present when we configure a DRB\n");
+    if (rlc_BearerConfig->rlc_Config->present == NR_RLC_Config_PR_am && UE->capability && UE->capability->rlc_Parameters
+        && UE->capability->rlc_Parameters->ext2
         && UE->capability->rlc_Parameters->ext2->am_WithLongSN_RedCap_r17 == NULL) {
       *rlc_BearerConfig->rlc_Config->choice.am->dl_AM_RLC.sn_FieldLength = NR_SN_FieldLengthAM_size12;
       *rlc_BearerConfig->rlc_Config->choice.am->ul_AM_RLC.sn_FieldLength = NR_SN_FieldLengthAM_size12;
     }
-    AssertFatal(rlc_BearerConfig->rlc_Config, "We expect rlc-Config to be always present when we configure a DRB\n");
     nr_rlc_add_drb(UE->rnti, drb->id, rlc_BearerConfig);
 
     nr_lc_config_t c = {.lcid = rlc_BearerConfig->logicalChannelIdentity, .nssai = drb->nr.nssai};
@@ -353,9 +379,8 @@ int handle_ue_context_drbs_setup(NR_UE_info_t *UE,
     resp_drb->id = drb->id;
     resp_drb->lcid = malloc_or_fail(sizeof(*resp_drb->lcid));
     *resp_drb->lcid = c.lcid;
-    // just put same number of tunnels in DL as in UL
-    DevAssert(drb->up_ul_tnl_len == 1);
-    resp_drb->up_dl_tnl_len = drb->up_ul_tnl_len;
+    // one tunnel, also if the CU offers a second one (PDCP duplication)
+    resp_drb->up_dl_tnl_len = 1;
     if (f1inst >= 0) { // we actually use F1-U
       // F1-U tunnel setup: 1 GTP-U tunnel per DRB
       gtpv1u_gnb_create_tunnel_req_t req = {.ue_id = UE->rnti,
@@ -367,12 +392,9 @@ int handle_ue_context_drbs_setup(NR_UE_info_t *UE,
       resp_drb->up_dl_tnl[0] = f1_drb_gtpu_create(&req);
     }
 
-    if (!cellGroupConfig->rlc_BearerToAddModList)
-      cellGroupConfig->rlc_BearerToAddModList = calloc_or_fail(1, sizeof(*cellGroupConfig->rlc_BearerToAddModList));
-    int ret = ASN_SEQUENCE_ADD(&cellGroupConfig->rlc_BearerToAddModList->list, rlc_BearerConfig);
-    DevAssert(ret == 0);
+    set_rlc_bearer(cellGroupConfig, rlc_BearerConfig);
   }
-  return drbs_len;
+  return num_drbs;
 }
 
 static int handle_ue_context_drbs_release(NR_UE_info_t *UE,
@@ -382,21 +404,13 @@ static int handle_ue_context_drbs_release(NR_UE_info_t *UE,
 {
   DevAssert(req_drbs != NULL && cellGroupConfig != NULL);
   instance_t f1inst = get_f1_gtp_instance();
-  cellGroupConfig->rlc_BearerToReleaseList = calloc(1, sizeof(*cellGroupConfig->rlc_BearerToReleaseList));
-  AssertFatal(cellGroupConfig->rlc_BearerToReleaseList != NULL, "out of memory\n");
 
   for (int i = 0; i < drbs_len; i++) {
     const f1ap_drb_to_release_t *drb = &req_drbs[i];
 
     long lcid = get_lcid_from_drbid(drb->id);
-    int idx = 0;
-    while (idx < cellGroupConfig->rlc_BearerToAddModList->list.count) {
-      const NR_RLC_BearerConfig_t *bc = cellGroupConfig->rlc_BearerToAddModList->list.array[idx];
-      if (bc->logicalChannelIdentity == lcid)
-        break;
-      ++idx;
-    }
-    if (idx < cellGroupConfig->rlc_BearerToAddModList->list.count) {
+    const int idx = find_rlc_bearer(cellGroupConfig, lcid);
+    if (idx >= 0) {
       nr_mac_remove_lcid(&UE->UE_sched_ctrl, lcid);
       nr_rlc_release_entity(UE->rnti, lcid);
       if (f1inst >= 0) /* Delete F1 tunnel */
@@ -405,6 +419,9 @@ static int handle_ue_context_drbs_release(NR_UE_info_t *UE,
       long *plcid = malloc(sizeof(*plcid));
       AssertFatal(plcid, "out of memory\n");
       *plcid = lcid;
+      // allocated only here: an empty list cannot be encoded
+      if (!cellGroupConfig->rlc_BearerToReleaseList)
+        cellGroupConfig->rlc_BearerToReleaseList = calloc_or_fail(1, sizeof(*cellGroupConfig->rlc_BearerToReleaseList));
       int ret = ASN_SEQUENCE_ADD(&cellGroupConfig->rlc_BearerToReleaseList->list, plcid);
       DevAssert(ret == 0);
     }
@@ -606,11 +623,21 @@ static NR_UE_info_t *create_new_UE(gNB_MAC_INST *mac,
   int ssb_index = get_ssbidx_from_beam(cell, UE->UE_beam_index);
   if (is_SA) {
     cellGroupConfig = get_initial_cellGroupConfig(UE->uid, UE->is_redcap, scc, cell, &mac->rlc_config, ssb_index);
+    if (!cellGroupConfig) { // no SRS, CSI-RS or PUCCH resource for this UID: same answer as when the cell is full
+      release_ra_ue_inst(&mac->UE_info.uid_allocator, UE);
+      du_remove_f1_ue_data(rnti);
+      return NULL;
+    }
     cellGroupConfig->spCellConfig->reconfigurationWithSync = get_reconfiguration_with_sync(UE->rnti, UE->uid, cell, mac->frame);
     if (source_dedicated)
       release_stale_ho_source_bwps(cellGroupConfig->spCellConfig->spCellConfigDedicated, source_dedicated);
     UE->local_bwp_id = cell->radio_config.first_active_bwp;
   } else {
+    if (!verify_radio_configuration(UE->uid, false, scc, cell)) {
+      release_ra_ue_inst(&mac->UE_info.uid_allocator, UE);
+      du_remove_f1_ue_data(rnti);
+      return NULL;
+    }
     NR_UE_NR_Capability_t *cap = get_ue_nr_cap_from_cg_config_info(cgci);
     NR_FrequencyInfoDL_t *frequencyInfoDL = scc->downlinkConfigCommon->frequencyInfoDL;
     UE->uecap_fs_ids = feature_set_ids_handler(cap, frequencyInfoDL, EN_DC);
@@ -625,7 +652,6 @@ static NR_UE_info_t *create_new_UE(gNB_MAC_INST *mac,
   // by add_new_nr_ue(); it's a kind of chicken-and-egg problem), so below we
   // complete the UE context with the information that add_new_nr_ue() would
   // have added
-  AssertFatal(cellGroupConfig != NULL, "out of memory\n");
   UE->CellGroup = cellGroupConfig;
 
   if (get_softmodem_params()->phy_test) {
@@ -730,15 +756,33 @@ static void update_cellgroup_for_reestablishment(NR_UE_info_t *UE, NR_CellGroupC
       asn1cCallocOne(addmod->list.array[i]->reestablishRLC, NR_RLC_BearerConfig__reestablishRLC_true);
     }
   }
+  // only SRB1: an empty list cannot be encoded
+  if (addmod && addmod->list.count == 0) {
+    asn_sequence_empty(&addmod->list);
+    free_and_zero(new_CellGroup->rlc_BearerToAddModList);
+  }
+}
+
+void send_ue_context_setup_failure(uint32_t cu_ue_id, long cause_value)
+{
+  const f1ap_ue_context_setup_failure_t fail = {
+      .gNB_CU_ue_id = cu_ue_id,
+      .cause = F1AP_CAUSE_RADIO_NETWORK,
+      .cause_value = cause_value,
+  };
+  RC.nrmac[0]->mac_rrc.ue_context_setup_failure(&fail);
 }
 
 void ue_context_setup_request(const f1ap_ue_context_setup_req_t *req)
 {
   const bool is_SA = IS_SA_MODE(get_softmodem_params());
   gNB_MAC_INST *mac = RC.nrmac[0];
-  // TODO: Add proper error handling
   nr_cell_sched_t *cell = nr_mac_get_cell_by_cgi(mac, req->plmn, req->nr_cellid);
-  AssertFatal(cell != NULL, "cell with CGI (cellid=%lu) not found\n", req->nr_cellid);
+  if (!cell) {
+    LOG_E(NR_MAC, "CU UE ID %u: no cell %lu in this DU, sending UE Context Setup Failure\n", req->gNB_CU_ue_id, req->nr_cellid);
+    send_ue_context_setup_failure(req->gNB_CU_ue_id, F1AP_CauseRadioNetwork_cell_not_available);
+    return;
+  }
 
   f1ap_ue_context_setup_resp_t resp = {
     .gNB_CU_ue_id = req->gNB_CU_ue_id,
@@ -755,7 +799,7 @@ void ue_context_setup_request(const f1ap_ue_context_setup_req_t *req)
   if (cu2du->ho_prep_info != NULL) {
     get_ue_cap_and_source_cg_from_ho_prep_info(cu2du->ho_prep_info->buf, cu2du->ho_prep_info->len, &ue_cap, &source_cg);
   } else if (cu2du->ue_cap != NULL) {
-    ue_cap = get_ue_nr_cap(*req->gNB_DU_ue_id, cu2du->ue_cap->buf, cu2du->ue_cap->len);
+    ue_cap = get_ue_nr_cap(req->gNB_CU_ue_id, cu2du->ue_cap->buf, cu2du->ue_cap->len);
   }
   NR_MeasurementTimingConfiguration_t *mtc = NULL;
   if (cu2du->meas_timing_config != NULL)
@@ -771,7 +815,14 @@ void ue_context_setup_request(const f1ap_ue_context_setup_req_t *req)
     return nrdc_ue_context_setup_request(req);
   }
 
-  AssertFatal(is_SA || (cg_configinfo != NULL), "CG-ConfigInfo needed for NSA/phy-test/do-ra\n");
+  if (!is_SA && !cg_configinfo) {
+    LOG_E(NR_MAC, "CU UE ID %u: no valid CG-ConfigInfo in NSA, sending UE Context Setup Failure\n", req->gNB_CU_ue_id);
+    send_ue_context_setup_failure(req->gNB_CU_ue_id, F1AP_CauseRadioNetwork_unspecified);
+    ASN_STRUCT_FREE(asn_DEF_NR_MeasurementTimingConfiguration, mtc);
+    ASN_STRUCT_FREE(asn_DEF_NR_UE_NR_Capability, ue_cap);
+    ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, source_cg);
+    return;
+  }
 
   NR_SCHED_LOCK(&mac->sched_lock);
 
@@ -788,13 +839,9 @@ void ue_context_setup_request(const f1ap_ue_context_setup_req_t *req)
   if (!UE) {
     NR_SCHED_UNLOCK(&mac->sched_lock);
     LOG_W(NR_MAC, "CU UE ID %u: no UE context could be created or found, sending UE Context Setup Failure\n", req->gNB_CU_ue_id);
-    const f1ap_ue_context_setup_failure_t fail = {
-        .gNB_CU_ue_id = req->gNB_CU_ue_id,
-        .cause = F1AP_CAUSE_RADIO_NETWORK,
-        .cause_value = ue_id_provided ? F1AP_CauseRadioNetwork_unknown_or_already_allocated_gnb_du_ue_f1ap_id
-                                      : F1AP_CauseRadioNetwork_no_radio_resources_available,
-    };
-    mac->mac_rrc.ue_context_setup_failure(&fail);
+    send_ue_context_setup_failure(req->gNB_CU_ue_id,
+                                  ue_id_provided ? F1AP_CauseRadioNetwork_unknown_or_already_allocated_gnb_du_ue_f1ap_id
+                                                 : F1AP_CauseRadioNetwork_no_radio_resources_available);
     free_ue_context_setup_resp(&resp);
     ASN_STRUCT_FREE(asn_DEF_NR_CG_ConfigInfo, cg_configinfo);
     ASN_STRUCT_FREE(asn_DEF_NR_MeasurementTimingConfiguration, mtc);
@@ -912,7 +959,8 @@ void ue_context_modification_request(const f1ap_ue_context_mod_req_t *req)
 
   NR_UE_NR_Capability_t *ue_cap = NULL;
   if (req->cu_to_du_rrc_info != NULL) {
-    AssertFatal(req->cu_to_du_rrc_info->cg_configinfo == NULL, "CG-ConfigInfo not handled\n");
+    if (req->cu_to_du_rrc_info->cg_configinfo)
+      LOG_W(NR_MAC, "UE %04x: CG-ConfigInfo in a UE Context Modification Request not handled, ignoring it\n", req->gNB_DU_ue_id);
     if (req->cu_to_du_rrc_info->ue_cap) {
       byte_array_t *b = req->cu_to_du_rrc_info->ue_cap;
       ue_cap = get_ue_nr_cap(req->gNB_DU_ue_id, b->buf, b->len);
@@ -941,11 +989,16 @@ void ue_context_modification_request(const f1ap_ue_context_mod_req_t *req)
   }
 
   // SpCell CGI is optional in UE Context Modification (only present on handover).
-  // TODO: Add proper error handling
   nr_cell_sched_t *cell = (req->plmn && req->nr_cellid)
                               ? nr_mac_get_cell_by_cgi(mac, *req->plmn, *req->nr_cellid)
                               : UE->pcell;
-  AssertFatal(cell != NULL, "cell not found (no UE pcell or NRCGI provided)\n");
+  if (!cell) {
+    // TODO UE Context Modification Failure does not exist, stop handling the request.
+    LOG_E(NR_MAC, "UE %04x: no cell %lu in this DU, ignoring UE Context Modification Request\n", UE->rnti, *req->nr_cellid);
+    NR_SCHED_UNLOCK(&mac->sched_lock);
+    ASN_STRUCT_FREE(asn_DEF_NR_UE_NR_Capability, ue_cap);
+    return;
+  }
 
   NR_CellGroupConfig_t *new_CellGroup = get_cellgroup_config(UE);
 
@@ -1052,22 +1105,18 @@ void ue_context_modification_request(const f1ap_ue_context_mod_req_t *req)
       long lcid = get_lcid_from_drbid(req->drbs_rel[0].id);
       LOG_I(NR_MAC, "NR-DC hack: remove RLC lcid %ld from UE cell group config\n", lcid);
       NR_CellGroupConfig_t *cellGroupConfig = UE->CellGroup;
-      int idx = 0;
-      while (idx < cellGroupConfig->rlc_BearerToAddModList->list.count) {
-        const NR_RLC_BearerConfig_t *bc = cellGroupConfig->rlc_BearerToAddModList->list.array[idx];
-        if (bc->logicalChannelIdentity == lcid)
-          break;
-        idx++;
-      }
-      DevAssert(idx < cellGroupConfig->rlc_BearerToAddModList->list.count);
-      asn_sequence_del(&cellGroupConfig->rlc_BearerToAddModList->list, idx, 1);
+      const int idx = find_rlc_bearer(cellGroupConfig, lcid);
+      if (idx >= 0)
+        asn_sequence_del(&cellGroupConfig->rlc_BearerToAddModList->list, idx, 1);
     }
     ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, new_CellGroup); // we actually don't need it
   }
 
   if (req->transm_action_ind != NULL) {
-    AssertFatal(*req->transm_action_ind == TransmActionInd_STOP, "Transmission Action Indicator restart not handled yet\n");
-    nr_transmission_action_indicator_stop(mac, UE);
+    if (*req->transm_action_ind == TransmActionInd_STOP)
+      nr_transmission_action_indicator_stop(mac, UE);
+    else
+      LOG_W(NR_MAC, "UE %04x: Transmission Action Indicator restart not handled, ignoring it\n", UE->rnti);
   }
   NR_SCHED_UNLOCK(&mac->sched_lock);
 
@@ -1564,13 +1613,20 @@ void positioning_information_request(const f1ap_positioning_information_req_t *r
 {
   f1ap_positioning_information_resp_t resp = {.gNB_CU_ue_id = req->gNB_CU_ue_id, .gNB_DU_ue_id = req->gNB_DU_ue_id};
   gNB_MAC_INST *mac = RC.nrmac[0];
+  NR_SCHED_LOCK(&mac->sched_lock);
   NR_UE_info_t *UE = find_connected_nr_ue(&mac->UE_info, req->gNB_DU_ue_id);
+  if (!UE) {
+    NR_SCHED_UNLOCK(&mac->sched_lock);
+    LOG_W(NR_MAC, "unknown UE %04x, ignoring Positioning Information Request\n", req->gNB_DU_ue_id);
+    return;
+  }
   NR_UE_UL_BWP_t *current_UL_BWP = &UE->current_UL_BWP;
   NR_ServingCellConfigCommon_t *scc = UE->pcell->common_channels.ServingCellConfigCommon;
   if (current_UL_BWP->srs_Config) {
     resp.srs_configuration = calloc_or_fail(1, sizeof(*resp.srs_configuration));
     *resp.srs_configuration = cp_rrc_to_f1ap_srs_configuration(current_UL_BWP, scc);
   }
+  NR_SCHED_UNLOCK(&mac->sched_lock);
   mac->mac_rrc.positioning_information_response(&resp);
   free_positioning_information_resp(&resp);
 }
@@ -1583,6 +1639,11 @@ void positioning_activation_request(const f1ap_positioning_activation_req_t *req
   // Ignoring the SRS type and considering periodic SRS
   NR_SCHED_LOCK(&mac->sched_lock);
   NR_UE_info_t *UE = find_connected_nr_ue(&mac->UE_info, req->gNB_DU_ue_id);
+  if (!UE) {
+    NR_SCHED_UNLOCK(&mac->sched_lock);
+    LOG_W(NR_MAC, "unknown UE %04x, ignoring Positioning Activation Request\n", req->gNB_DU_ue_id);
+    return;
+  }
   add_pos_act_ue_context(mac, UE->rnti);
   NR_SCHED_UNLOCK(&mac->sched_lock);
   mac->mac_rrc.positioning_activation_response(&resp);
@@ -1591,8 +1652,23 @@ void positioning_activation_request(const f1ap_positioning_activation_req_t *req
 void positioning_measurement_request(const f1ap_positioning_measurement_req_t *req)
 {
   gNB_MAC_INST *mac = RC.nrmac[0];
+  // only UL RTOA is measured, and the numerology is taken from the SRS configuration, which is optional
+  const f1ap_pos_measurement_quantities_t *q = &req->pos_measurement_quantities;
+  bool supported = req->srs_configuration && req->srs_configuration->srs_carrier_list.srs_carrier_list_length > 0;
+  for (int i = 0; i < q->pos_measurement_quantities_length; i++)
+    supported &= q->pos_measurement_quantities_item[i].pos_measurement_type == F1AP_POSMEASUREMENTTYPE_UL_RTOA;
+  if (!supported) {
+    LOG_E(NR_MAC, "Positioning Measurement Request without SRS configuration or with a quantity other than UL RTOA\n");
+    const f1ap_positioning_measurement_failure_t fail = {.transaction_id = req->transaction_id,
+                                                         .lmf_measurement_id = req->lmf_measurement_id,
+                                                         .ran_measurement_id = req->ran_measurement_id,
+                                                         .cause = F1AP_CAUSE_RADIO_NETWORK};
+    mac->mac_rrc.positioning_measurement_failure(&fail);
+    return;
+  }
   NR_SCHED_LOCK(&mac->sched_lock);
   positioning_measurement_info_t *pos_meas_info = &mac->pos_meas_info;
+  free_positioning_measurement_req(&pos_meas_info->meas_req);
   pos_meas_info->meas_req = cp_positioning_measurement_req(req);
   pos_meas_info->active = true;
   NR_SCHED_UNLOCK(&mac->sched_lock);

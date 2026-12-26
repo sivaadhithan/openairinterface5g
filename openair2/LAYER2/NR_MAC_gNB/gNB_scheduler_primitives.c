@@ -3639,7 +3639,7 @@ void nr_mac_clean_cellgroup(NR_CellGroupConfig_t *cell_group)
     cell_group->rlc_BearerToReleaseList = NULL;
   }
   /* remove reestablishRLC, we don't need it anymore */
-  for (int i = 0; i < cell_group->rlc_BearerToAddModList->list.count; ++i)
+  for (int i = 0; cell_group->rlc_BearerToAddModList && i < cell_group->rlc_BearerToAddModList->list.count; ++i)
     free_and_zero(cell_group->rlc_BearerToAddModList->list.array[i]->reestablishRLC);
   /* remove the BWP release lists */
   NR_ServingCellConfig_t *scd = spCellConfig ? spCellConfig->spCellConfigDedicated : NULL;

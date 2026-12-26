@@ -4355,10 +4355,7 @@ NR_RLC_BearerConfig_t *get_DRB_RLC_BearerConfig(long lcChannelId,
   return rlc_BearerConfig;
 }
 
-static bool verify_radio_configuration(int uid,
-                                       bool redcap,
-                                       const NR_ServingCellConfigCommon_t *scc,
-                                       const nr_cell_sched_t *cell)
+bool verify_radio_configuration(int uid, bool redcap, const NR_ServingCellConfigCommon_t *scc, const nr_cell_sched_t *cell)
 {
   const nr_mac_config_t *configuration = &cell->radio_config;
   const frame_structure_t *fs = &cell->frame_structure;
@@ -4962,6 +4959,17 @@ NR_MeasurementTimingConfiguration_t *get_nr_mtc(uint8_t *buf, uint32_t len)
   asn_dec_rval_t dec_rval = uper_decode(NULL, &asn_DEF_NR_MeasurementTimingConfiguration, (void **)&mtc, buf, len, 0, 0);
   if (dec_rval.code != RC_OK) {
     LOG_E(NR_MAC, "cannot decode NR MeasurementTimingConfiguration, ignoring\n");
+    ASN_STRUCT_FREE(asn_DEF_NR_MeasurementTimingConfiguration, mtc);
+    return NULL;
+  }
+  /* what create_measgap_config() reads; most of it is optional */
+  if (mtc->criticalExtensions.present != NR_MeasurementTimingConfiguration__criticalExtensions_PR_c1
+      || mtc->criticalExtensions.choice.c1->present
+             != NR_MeasurementTimingConfiguration__criticalExtensions__c1_PR_measTimingConf
+      || !mtc->criticalExtensions.choice.c1->choice.measTimingConf->measTiming
+      || mtc->criticalExtensions.choice.c1->choice.measTimingConf->measTiming->list.count == 0
+      || !mtc->criticalExtensions.choice.c1->choice.measTimingConf->measTiming->list.array[0]->frequencyAndTiming) {
+    LOG_W(NR_MAC, "MeasurementTimingConfiguration without frequency and timing, ignoring\n");
     ASN_STRUCT_FREE(asn_DEF_NR_MeasurementTimingConfiguration, mtc);
     return NULL;
   }

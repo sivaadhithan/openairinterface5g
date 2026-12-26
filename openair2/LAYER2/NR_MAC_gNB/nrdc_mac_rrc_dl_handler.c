@@ -37,6 +37,12 @@ static NR_UE_info_t *nrdc_create_new_UE(gNB_MAC_INST *mac, nr_cell_sched_t *cell
   NR_COMMON_channels_t *cc = &cell->common_channels;
   const NR_ServingCellConfigCommon_t *scc = cc->ServingCellConfigCommon;
 
+  if (!verify_radio_configuration(UE->uid, false, scc, cell)) {
+    release_ra_ue_inst(&mac->UE_info.uid_allocator, UE);
+    du_remove_f1_ue_data(rnti);
+    return NULL;
+  }
+
   /* mimic NSA way to create a new UE (with adaptations) */
   NR_UE_NR_Capability_t *cap = get_ue_nr_cap_from_cg_config_info(cgci);
   int ssb_index = get_ssbidx_from_beam(cell, UE->UE_beam_index);
@@ -71,9 +77,8 @@ void nrdc_ue_context_setup_request(const f1ap_ue_context_setup_req_t *req)
   LOG_D(NR_MAC, "nrdc_ue_context_setup_request called!\n");
 
   gNB_MAC_INST *mac = RC.nrmac[0];
-  // TODO: Add proper error handling
+  // the caller checked that the cell exists
   nr_cell_sched_t *cell = nr_mac_get_cell_by_cgi(mac, req->plmn, req->nr_cellid);
-  AssertFatal(cell != NULL, "cell with CGI (cellid=%lu) not found\n", req->nr_cellid);
 
   f1ap_ue_context_setup_resp_t resp = {
     .gNB_CU_ue_id = req->gNB_CU_ue_id,

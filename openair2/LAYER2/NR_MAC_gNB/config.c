@@ -1251,6 +1251,8 @@ bool nr_mac_configure_other_sib(nr_cell_sched_t *cell, int num_cu_sib, const f1a
         if (dec_rval.code != RC_OK) {
           LOG_E(NR_MAC, "cannot decode SIB%d from CU\n", config_sibs[i]);
           ASN_STRUCT_FREE(asn_DEF_NR_SIB2, sib2);
+          free(type);
+          break;
         }
         type->choice.sib2 = sib2;
         add_sib_to_systeminformation(sysInfo, type);

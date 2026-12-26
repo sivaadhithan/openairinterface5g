@@ -506,7 +506,8 @@ static NR_MeasurementTimingConfiguration_t *extract_mtc(uint8_t *buf, int buf_le
       || mtc->criticalExtensions.choice.c1->present != NR_MeasurementTimingConfiguration__criticalExtensions__c1_PR_measTimingConf
       || mtc->criticalExtensions.choice.c1->choice.measTimingConf == NULL
       || mtc->criticalExtensions.choice.c1->choice.measTimingConf->measTiming == NULL
-      || mtc->criticalExtensions.choice.c1->choice.measTimingConf->measTiming->list.count == 0) {
+      || mtc->criticalExtensions.choice.c1->choice.measTimingConf->measTiming->list.count == 0
+      || mtc->criticalExtensions.choice.c1->choice.measTimingConf->measTiming->list.array[0]->frequencyAndTiming == NULL) {
     LOG_E(NR_RRC, "error: measurementTimingConfiguration does not have expected format (at least one measTiming entry\n");
     if (LOG_DEBUGFLAG(DEBUG_ASN1))
       xer_fprint(stdout, &asn_DEF_NR_MeasurementTimingConfiguration, mtc);

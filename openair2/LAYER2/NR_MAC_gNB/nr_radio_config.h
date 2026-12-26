@@ -147,6 +147,7 @@ NR_CellGroupConfig_t *update_cellGroupConfig_for_reconfig(NR_CellGroupConfig_t *
                                                           int old_bwp,
                                                           int new_bwp,
                                                           int ssb_index);
+bool verify_radio_configuration(int uid, bool redcap, const NR_ServingCellConfigCommon_t *scc, const nr_cell_sched_t *cell);
 NR_MeasurementTimingConfiguration_t *get_nr_mtc(uint8_t *buf, uint32_t len);
 measgap_config_t create_measgap_config(const NR_MeasurementTimingConfiguration_t *mtc, int scs, int min_k1);
 int encode_measgap_config(const measgap_config_t *c, uint8_t *buf);
