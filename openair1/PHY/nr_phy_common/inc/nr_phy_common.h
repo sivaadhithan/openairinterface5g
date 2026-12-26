@@ -78,6 +78,13 @@ void get_s1_s2(int *s1, int *s2, int rbsize, int nr_symbols, int start_symb, uin
 double get_beta_offset_harq_ack(uint8_t beta_offset_index);
 double get_beta_offset_csi(const uint8_t beta_offset_idx);
 double get_alpha_scaling_value(uint8_t alpha_scaling);
+/* Fewest coded bits for a UCI payload on PUSCH. The polar code (12 bits and more) needs the CRC and parity check bits,
+ * TS 38.212 6.3.1.2 and 6.3.1.3.1, and more than 36 bits: below, its length N can be 32 (5.3.1), which is not supported */
+static inline int nr_uci_min_coded_bits(int n_bits)
+{
+  return n_bits < 12 ? n_bits : max(n_bits + (n_bits < 20 ? 6 + 3 : 11), 37);
+}
+
 uint32_t get_Qd(const uint32_t ouci,
                 double beta,
                 double alpha,

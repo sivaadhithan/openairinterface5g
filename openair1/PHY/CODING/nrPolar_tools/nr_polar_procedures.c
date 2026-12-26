@@ -140,7 +140,7 @@ uint32_t nr_polar_output_length(uint16_t K, uint16_t E, uint8_t n_max)
   int n_1, n_2, n_min = 5;
   double R_min = 1.0 / 8;
 
-  if ((E <= (9.0 / 8) * pow(2, ceil_log2_u32(E) - 1)) && (K / E < 9.0 / 16)) {
+  if ((E <= (9.0 / 8) * pow(2, ceil_log2_u32(E) - 1)) && (K / (double)E < 9.0 / 16)) {
     n_1 = ceil_log2_u32(E) - 1;
   } else {
     n_1 = ceil_log2_u32(E);

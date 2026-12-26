@@ -559,6 +559,9 @@ void nr_uci_encoding(uint64_t payload, uint8_t nr_bit, uint8_t aggregation_level
     uint32_t pattern = encodeSmallBlock(payload, A, Qm);
     int N = A == 1 ? Qm : A == 2 ? 3 * Qm : 32;
     fill_pattern(b, pattern, N, E);
+  } else if (onPUSCH && E < nr_uci_min_coded_bits(A)) {
+    // the gNB left too few REs to this UCI
+    LOG_W(NR_PHY, "UCI of %d bits on PUSCH with %d coded bits: not encoded\n", A, E);
   } else { // A >= 12
     // Polar encoder handles encoding and rate matching internally
     payload = reverse_bits(payload, A);

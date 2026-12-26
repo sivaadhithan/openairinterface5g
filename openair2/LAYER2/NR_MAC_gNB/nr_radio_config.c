@@ -1825,12 +1825,13 @@ static NR_SetupRelease_PUSCH_Config_t *config_pusch(const nr_mac_config_t *confi
   *pusch_Config->maxRank = set_ul_max_layers(configuration, uecap, ul_id);
   pusch_Config->rbg_Size = NULL;
   /* for every UE: the UE multiplexes the HARQ-ACK and CSI of a PUCCH overlapping a PUSCH into the PUSCH (TS 38.213 9.2.5),
-   * and sends the aperiodic CSI reports on PUSCH. Without betaOffsets, the UE uses the default ones of TS 38.331 */
+   * and sends the aperiodic CSI reports on PUSCH. Without betaOffsets, the UE uses the default ones of TS 38.331.
+   * scaling f0p8: at most 80 % of the REs for the UCI. With f1, the UCI can take them all in a small PUSCH at a low MCS */
   if (!pusch_Config->uci_OnPUSCH) {
     pusch_Config->uci_OnPUSCH = calloc(1, sizeof(*pusch_Config->uci_OnPUSCH));
     pusch_Config->uci_OnPUSCH->present = NR_SetupRelease_UCI_OnPUSCH_PR_setup;
     pusch_Config->uci_OnPUSCH->choice.setup = calloc(1, sizeof(*pusch_Config->uci_OnPUSCH->choice.setup));
-    pusch_Config->uci_OnPUSCH->choice.setup->scaling = NR_UCI_OnPUSCH__scaling_f1;
+    pusch_Config->uci_OnPUSCH->choice.setup->scaling = NR_UCI_OnPUSCH__scaling_f0p8;
   }
   pusch_Config->tp_pi2BPSK = NULL;
 

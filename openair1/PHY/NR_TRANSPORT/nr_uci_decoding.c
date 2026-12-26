@@ -5,6 +5,7 @@
 #include "PHY/NR_TRANSPORT/nr_transport_proto.h"
 #include "PHY/CODING/nrSmallBlock/nr_small_block_defs.h"
 #include "PHY/NR_TRANSPORT/nr_ulsch.h"
+#include "PHY/nr_phy_common/inc/nr_phy_common.h"
 
 typedef struct {
   uint64_t payload;
@@ -43,6 +44,11 @@ void set_uci_payload(uint64_t *in, int n_bits, int n_bytes, uint8_t *out, int fr
 static nr_uci_decoder_result_t uci_on_pusch_decoded_helper(const int16_t *llrs, int n_bits, int E, int Qm)
 {
   nr_uci_decoder_result_t res = {0};
+  // the HARQ-ACK and the limit on the REs of the UCI can leave the CSI too few coded bits
+  if (E < nr_uci_min_coded_bits(n_bits)) {
+    res.crc_result = 1;
+    return res;
+  }
   if (n_bits > 11) {
     // Polar decoding
     AssertFatal(n_bits <= 64, "Polar decoded seems to be capped to 64 bits\n");
