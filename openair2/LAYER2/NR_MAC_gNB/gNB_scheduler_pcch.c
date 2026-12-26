@@ -526,7 +526,19 @@ void schedule_nr_pcch(gNB_MAC_INST *mac,
   int beam_index = get_beam_from_ssbidx(cell, ssb_for_paging);
   const int n_slots_frame = cell->frame_structure.numb_slots_frame;
   NR_beam_alloc_t beam = beam_allocation_procedure(&cell->beam_info, frameP, slotP, beam_index, n_slots_frame);
-  AssertFatal(beam.idx >= 0, "Cannot allocate beam for PCCH paging (ssb=%d)\n", ssb_for_paging);
+  if (beam.idx < 0) {
+    LOG_W(NR_MAC,
+          "[%04d.%02d][gNB %d] no free beam for PCCH (ssb=%d, UE_ID=%u, records=%d), re-enqueue\n",
+          frameP,
+          slotP,
+          mac->Mod_id,
+          ssb_for_paging,
+          pcch_ue_id,
+          batch_count);
+    nr_mac_pcch_queue_reenqueue(&cc->pcch_queue, mac->Mod_id, pcch_batch, batch_count);
+    free_byte_array(pcch_sdu);
+    return;
+  }
 
   /* Determine CCE aggregation level and allocate CCE for PCCH PDCCH in the paging search space (Type2-PDCCH CSS set),
    * configured by pagingSearchSpace in PDCCH-ConfigCommon for DCI format 1_0 with CRC scrambled by P-RNTI

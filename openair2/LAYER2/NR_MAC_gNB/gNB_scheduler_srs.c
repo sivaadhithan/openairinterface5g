@@ -429,7 +429,7 @@ void nr_srs_ri_computation(const nfapi_nr_srs_normalized_channel_iq_matrix_t *nr
       antenna_rank[count] = count_pivots;
       count++;
     }
-    *ul_ri = most_frequent_ri(antenna_rank, num_prgs) - 1;
+    *ul_ri = max(most_frequent_ri(antenna_rank, num_prgs), 1) - 1;
 
   } else if (row == 8 && col == 2) {
 
@@ -443,7 +443,9 @@ void nr_srs_ri_computation(const nfapi_nr_srs_normalized_channel_iq_matrix_t *nr
     *ul_ri = most_frequent_ri(antenna_rank, num_prgs);
 
   } else {
-    AssertFatal(1 == 0, "nr_srs_ri_computation() function is not implemented for row = %i and col = %i\n", row, col);
+    // the number of SRS ports depends on the capabilities of the UE
+    LOG_W(NR_MAC, "no rank estimation from the SRS for %d gNB antennas and %d UE ports, using rank 1\n", row, col);
+    *ul_ri = 0;
   }
 }
 
