@@ -1572,6 +1572,8 @@ byte_array_t get_HandoverPreparationInformation(nr_rrc_reconfig_param_t *params)
       uper_decode(NULL, &asn_DEF_NR_UE_CapabilityRAT_ContainerList, (void **)&clist, params->ue_cap.buf, params->ue_cap.len, 0, 0);
   if (dec_rval.code != RC_OK) {
     LOG_W(NR_RRC, "Failed to decode UE capability container list for HandoverPreparationInformation, ignoring capabilities\n");
+    ASN_STRUCT_FREE(asn_DEF_NR_UE_CapabilityRAT_ContainerList, clist);
+    ASN_STRUCT_FREE_CONTENTS_ONLY(asn_DEF_NR_HandoverPreparationInformation, &hoPrepInfo);
     return buffer;
   }
   hpi->ue_CapabilityRAT_List = *clist;

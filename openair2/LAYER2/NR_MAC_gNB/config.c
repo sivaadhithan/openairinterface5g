@@ -1242,17 +1242,18 @@ bool nr_mac_configure_other_sib(nr_cell_sched_t *cell, int num_cu_sib, const f1a
   if (num_cu_sib + num_du_sib == 0)
     return false; /* no updates */
 
-  int config_sibs[num_cu_sib + num_du_sib];
+  int config_sibs[num_cu_sib + num_du_sib]; // the SIBs that SIB1 advertises
+  int num_sibs = 0;
   NR_SystemInformation_IEs_t *sysInfo = calloc(1, sizeof(*sysInfo)); //for SIB up to 14 included
   NR_SystemInformation_IEs_t *sysInfov17 = calloc(1, sizeof(*sysInfov17)); // for othersibs
   for (int i = 0; i < num_cu_sib; i++) {
-    config_sibs[i] = cu_sib[i].SI_type;
+    const int sib_type = cu_sib[i].SI_type;
     const byte_array_t *container = &cu_sib[i].SI_container;
     if (!container->buf || container->len == 0) {
-      LOG_W(NR_MAC, "SIB%d container is invalid (ptr=%p len=%zu), skipping\n", config_sibs[i], container->buf, container->len);
+      LOG_W(NR_MAC, "SIB%d container is invalid (ptr=%p len=%zu), skipping\n", sib_type, container->buf, container->len);
       continue;
     }
-    switch (config_sibs[i]) {
+    switch (sib_type) {
       case NR_SIB_2: {
         struct NR_SystemInformation_IEs__sib_TypeAndInfo__Member *type = calloc(1, sizeof(*type));
         type->present = NR_SystemInformation_IEs__sib_TypeAndInfo__Member_PR_sib2;
@@ -1260,13 +1261,14 @@ bool nr_mac_configure_other_sib(nr_cell_sched_t *cell, int num_cu_sib, const f1a
         NR_SIB2_t *sib2 = NULL;
         asn_dec_rval_t dec_rval = uper_decode(NULL, &asn_DEF_NR_SIB2, (void **)&sib2, container->buf, container->len, 0, 0);
         if (dec_rval.code != RC_OK) {
-          LOG_E(NR_MAC, "cannot decode SIB%d from CU\n", config_sibs[i]);
+          LOG_E(NR_MAC, "cannot decode SIB%d from CU\n", sib_type);
           ASN_STRUCT_FREE(asn_DEF_NR_SIB2, sib2);
           free(type);
           break;
         }
         type->choice.sib2 = sib2;
         add_sib_to_systeminformation(sysInfo, type);
+        config_sibs[num_sibs++] = sib_type;
         break;
       }
       case NR_SIB_3: {
@@ -1275,13 +1277,14 @@ bool nr_mac_configure_other_sib(nr_cell_sched_t *cell, int num_cu_sib, const f1a
         NR_SIB3_t *sib3 = NULL;
         asn_dec_rval_t dec_rval = uper_decode(NULL, &asn_DEF_NR_SIB3, (void **)&sib3, container->buf, container->len, 0, 0);
         if (dec_rval.code != RC_OK) {
-          LOG_E(NR_MAC, "cannot decode SIB%d from CU\n", config_sibs[i]);
+          LOG_E(NR_MAC, "cannot decode SIB%d from CU\n", sib_type);
           ASN_STRUCT_FREE(asn_DEF_NR_SIB3, sib3);
           free(type);
           break;
         }
         type->choice.sib3 = sib3;
         add_sib_to_systeminformation(sysInfo, type);
+        config_sibs[num_sibs++] = sib_type;
         break;
       }
       case NR_SIB_4: {
@@ -1290,25 +1293,26 @@ bool nr_mac_configure_other_sib(nr_cell_sched_t *cell, int num_cu_sib, const f1a
         NR_SIB4_t *sib4 = NULL;
         asn_dec_rval_t dec_rval = uper_decode(NULL, &asn_DEF_NR_SIB4, (void **)&sib4, container->buf, container->len, 0, 0);
         if (dec_rval.code != RC_OK) {
-          LOG_E(NR_MAC, "cannot decode SIB%d from CU\n", config_sibs[i]);
+          LOG_E(NR_MAC, "cannot decode SIB%d from CU\n", sib_type);
           ASN_STRUCT_FREE(asn_DEF_NR_SIB4, sib4);
           free(type);
           break;
         }
         type->choice.sib4 = sib4;
         add_sib_to_systeminformation(sysInfo, type);
+        config_sibs[num_sibs++] = sib_type;
         break;
       }
       default :
-        AssertFatal(false, "Invalid or not supported SIB%d\n", config_sibs[i]);
+        LOG_E(NR_MAC, "SIB%d from CU not supported, not broadcast\n", sib_type);
+        break;
     }
   }
 
   for (int i = 0; i < num_du_sib; i++) {
     nr_SIBs_t *si = (nr_SIBs_t *)seq_arr_at(du_SIBs, i);
-    int sib_idx = i + num_cu_sib;
-    config_sibs[sib_idx] = si->SIB_type;
-    switch (config_sibs[sib_idx]) {
+    config_sibs[num_sibs++] = si->SIB_type;
+    switch (si->SIB_type) {
       case NR_SIB_19: {
         struct NR_SystemInformation_IEs__sib_TypeAndInfo__Member *type_du = calloc(1, sizeof(*type_du));
         type_du->present = NR_SystemInformation_IEs__sib_TypeAndInfo__Member_PR_sib19_v1700;
@@ -1318,11 +1322,17 @@ bool nr_mac_configure_other_sib(nr_cell_sched_t *cell, int num_cu_sib, const f1a
         break;
       }
       default :
-        AssertFatal(false, "Invalid or not supported SIB%d\n", sib_idx);
+        AssertFatal(false, "Invalid or not supported SIB%d\n", si->SIB_type);
     }
   }
 
-  update_SIB1_NR_SI(cc->sib1, num_cu_sib + num_du_sib, config_sibs);
+  if (num_sibs == 0) { // nothing usable from the CU
+    ASN_STRUCT_FREE(asn_DEF_NR_SystemInformation_IEs, sysInfo);
+    ASN_STRUCT_FREE(asn_DEF_NR_SystemInformation_IEs, sysInfov17);
+    return false;
+  }
+
+  update_SIB1_NR_SI(cc->sib1, num_sibs, config_sibs);
   cc->sib1_bcch_length = encode_SIB_NR(cc->sib1, cc->sib1_bcch_pdu, sizeof(cc->sib1_bcch_pdu));
   AssertFatal(cc->sib1_bcch_length > 0, "could not encode SIB1\n");
 

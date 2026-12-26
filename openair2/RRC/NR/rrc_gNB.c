@@ -681,14 +681,13 @@ static void rrc_gNB_generate_RRCSetup(instance_t instance,
 
   gNB_RRC_UE_t *ue_p = &ue_context_pP->ue_context;
   gNB_RRC_INST *rrc = RC.nrrrc[instance];
-  unsigned char buf[1024];
+  unsigned char buf[masterCellGroup_len + 200]; // the other IEs are the configuration of SRB1
   uint8_t xid = rrc_gNB_get_next_transaction_identifier(instance);
   rrc_start_transaction(ue_p, xid, RRC_SETUP);
   NR_SRB_ToAddModList_t *SRBs = createSRBlist(ue_p, false);
 
   int size = do_RRCSetup(buf, sizeof(buf), xid, masterCellGroup, masterCellGroup_len, SRBs);
   AssertFatal(size > 0, "do_RRCSetup failed\n");
-  AssertFatal(size <= 1024, "memory corruption\n");
 
   LOG_DUMPMSG(NR_RRC, DEBUG_RRC, (char *)buf, size, "[MSG] RRC Setup\n");
   freeSRBlist(SRBs);
@@ -1427,7 +1426,7 @@ static void rrc_gNB_setup_new_ue(gNB_RRC_INST *rrc, rrc_gNB_ue_context_t *ue_con
 {
   // If the DU to CU RRC Container IE is not included in the INITIAL UL RRC MESSAGE TRANSFER,
   // the gNB-CU should reject the UE under the assumption that the gNB-DU is not able to serve such UE
-  if (msg->du2cu_rrc_container == NULL) {
+  if (msg->du2cu_rrc_container == NULL || msg->du2cu_rrc_container_length == 0) {
     // this will remove the UE context
     rrc_gNB_generate_RRCReject(rrc, ue_context_p);
     return;
