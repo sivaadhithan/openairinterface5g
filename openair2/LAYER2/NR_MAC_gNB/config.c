@@ -980,19 +980,20 @@ static int config_sched_ctrlSIB1(nr_cell_sched_t *cell)
   for (int i = 0; i < get_max_ssbs(scc); i++) {
     if (is_ssb_configured(scc, i)) {
       uint16_t ssb_start_symbol = get_ssb_start_symbol(band, scs, i);
-      get_type0_PDCCH_CSS_config_parameters(&type0_PDCCH_CSS_config,
-                                            0,
-                                            mib,
-                                            numb_slots_frame,
-                                            cell->ssb_SubcarrierOffset,
-                                            ssb_start_symbol,
-                                            scs,
-                                            frequency_range,
-                                            band,
-                                            bw,
-                                            i,
-                                            ssb_frame_periodicity,
-                                            prb_offset);
+      const bool valid = get_type0_PDCCH_CSS_config_parameters(&type0_PDCCH_CSS_config,
+                                                               0,
+                                                               mib,
+                                                               numb_slots_frame,
+                                                               cell->ssb_SubcarrierOffset,
+                                                               ssb_start_symbol,
+                                                               scs,
+                                                               frequency_range,
+                                                               band,
+                                                               bw,
+                                                               i,
+                                                               ssb_frame_periodicity,
+                                                               prb_offset);
+      AssertFatal(valid, "wrong PDCCH configuration of SIB1\n");
       fill_searchSpaceZero(&sched_ctrlCommon->search_space[i], numb_slots_frame, &type0_PDCCH_CSS_config);
     }
   }

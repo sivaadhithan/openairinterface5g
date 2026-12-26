@@ -3796,7 +3796,7 @@ uint32_t get_Y(const NR_SearchSpace_t *ss, int slot, rnti_t rnti) {
   return Y;
 }
 
-void get_type0_PDCCH_CSS_config_parameters(NR_Type0_PDCCH_CSS_config_t *type0_PDCCH_CSS_config,
+bool get_type0_PDCCH_CSS_config_parameters(NR_Type0_PDCCH_CSS_config_t *type0_PDCCH_CSS_config,
                                            frame_t frameP,
                                            const NR_MIB_t *mib,
                                            uint8_t num_slot_per_frame,
@@ -3812,7 +3812,7 @@ void get_type0_PDCCH_CSS_config_parameters(NR_Type0_PDCCH_CSS_config_t *type0_PD
 {
   if (!mib) {
     LOG_E(MAC, "get_type0_PDCCH_CSS_config_parameters() called while mib is not available, mac layer incoherency\n");
-    return;
+    return false;
   }
   // according to Table 5.3.5-1 in 38.104
   // band 79 is the only one which minimum is 40
@@ -3859,14 +3859,20 @@ void get_type0_PDCCH_CSS_config_parameters(NR_Type0_PDCCH_CSS_config_t *type0_PD
   //  type0-pdcch coreset
   switch(((int)scs_ssb << 3) | (int)scs_pdcch) {
     case (NR_SubcarrierSpacing_kHz15 << 3) | NR_SubcarrierSpacing_kHz15:
-      AssertFatal(index_4msb < 15, "38.213 Table 13-1 4 MSB out of range\n");
+      if (index_4msb >= 15) {
+        LOG_E(NR_MAC, "38.213 Table 13-1 4 MSB out of range\n");
+        return false;
+      }
       type0_PDCCH_CSS_config->type0_pdcch_ss_mux_pattern = 1;
       type0_PDCCH_CSS_config->num_rbs = table_38213_13_1_c2[index_4msb];
       type0_PDCCH_CSS_config->num_symbols = table_38213_13_1_c3[index_4msb];
       type0_PDCCH_CSS_config->rb_offset = table_38213_13_1_c4[index_4msb];
       break;
     case (NR_SubcarrierSpacing_kHz15 << 3) | NR_SubcarrierSpacing_kHz30:
-      AssertFatal(index_4msb < 14, "38.213 Table 13-2 4 MSB out of range\n");
+      if (index_4msb >= 14) {
+        LOG_E(NR_MAC, "38.213 Table 13-2 4 MSB out of range\n");
+        return false;
+      }
       type0_PDCCH_CSS_config->type0_pdcch_ss_mux_pattern = 1;
       type0_PDCCH_CSS_config->num_rbs = table_38213_13_2_c2[index_4msb];
       type0_PDCCH_CSS_config->num_symbols = table_38213_13_2_c3[index_4msb];
@@ -3874,13 +3880,19 @@ void get_type0_PDCCH_CSS_config_parameters(NR_Type0_PDCCH_CSS_config_t *type0_PD
       break;
     case (NR_SubcarrierSpacing_kHz30 << 3) | NR_SubcarrierSpacing_kHz15:
       if((min_channel_bw & bw_5MHz) | (min_channel_bw & bw_10MHz)) {
-        AssertFatal(index_4msb < 9, "38.213 Table 13-3 4 MSB out of range\n");
+        if (index_4msb >= 9) {
+          LOG_E(NR_MAC, "38.213 Table 13-3 4 MSB out of range\n");
+          return false;
+        }
         type0_PDCCH_CSS_config->type0_pdcch_ss_mux_pattern = 1;
         type0_PDCCH_CSS_config->num_rbs = table_38213_13_3_c2[index_4msb];
         type0_PDCCH_CSS_config->num_symbols = table_38213_13_3_c3[index_4msb];
         type0_PDCCH_CSS_config->rb_offset = table_38213_13_3_c4[index_4msb];
       } else if(min_channel_bw & bw_40MHz) {
-        AssertFatal(index_4msb < 9, "38.213 Table 13-5 4 MSB out of range\n");
+        if (index_4msb >= 9) {
+          LOG_E(NR_MAC, "38.213 Table 13-5 4 MSB out of range\n");
+          return false;
+        }
         type0_PDCCH_CSS_config->type0_pdcch_ss_mux_pattern = 1;
         type0_PDCCH_CSS_config->num_rbs = table_38213_13_5_c2[index_4msb];
         type0_PDCCH_CSS_config->num_symbols = table_38213_13_5_c3[index_4msb];
@@ -3895,7 +3907,10 @@ void get_type0_PDCCH_CSS_config_parameters(NR_Type0_PDCCH_CSS_config_t *type0_PD
         type0_PDCCH_CSS_config->rb_offset = table_38213_13_4_c4[index_4msb];
 
       } else if(min_channel_bw & bw_40MHz) {
-        AssertFatal(index_4msb < 10, "38.213 Table 13-6 4 MSB out of range\n");
+        if (index_4msb >= 10) {
+          LOG_E(NR_MAC, "38.213 Table 13-6 4 MSB out of range\n");
+          return false;
+        }
         type0_PDCCH_CSS_config->type0_pdcch_ss_mux_pattern = 1;
         type0_PDCCH_CSS_config->num_rbs = table_38213_13_6_c2[index_4msb];
         type0_PDCCH_CSS_config->num_symbols = table_38213_13_6_c3[index_4msb];
@@ -3903,7 +3918,10 @@ void get_type0_PDCCH_CSS_config_parameters(NR_Type0_PDCCH_CSS_config_t *type0_PD
       } else{ ; }
       break;
     case (NR_SubcarrierSpacing_kHz120 << 3) | NR_SubcarrierSpacing_kHz60:
-      AssertFatal(index_4msb < 12, "38.213 Table 13-7 4 MSB out of range\n");
+      if (index_4msb >= 12) {
+        LOG_E(NR_MAC, "38.213 Table 13-7 4 MSB out of range\n");
+        return false;
+      }
       if (index_4msb < 8) {
         type0_PDCCH_CSS_config->type0_pdcch_ss_mux_pattern = 1;
       } else if (index_4msb < 12) {
@@ -3919,7 +3937,10 @@ void get_type0_PDCCH_CSS_config_parameters(NR_Type0_PDCCH_CSS_config_t *type0_PD
       }
       break;
     case (NR_SubcarrierSpacing_kHz120 << 3) | NR_SubcarrierSpacing_kHz120:
-      AssertFatal(index_4msb < 8, "38.213 Table 13-8 4 MSB out of range\n");
+      if (index_4msb >= 8) {
+        LOG_E(NR_MAC, "38.213 Table 13-8 4 MSB out of range\n");
+        return false;
+      }
       if (index_4msb < 4) {
         type0_PDCCH_CSS_config->type0_pdcch_ss_mux_pattern = 1;
       } else if (index_4msb < 8) {
@@ -3935,14 +3956,20 @@ void get_type0_PDCCH_CSS_config_parameters(NR_Type0_PDCCH_CSS_config_t *type0_PD
       }
       break;
     case (NR_SubcarrierSpacing_kHz240 << 3) | NR_SubcarrierSpacing_kHz60:
-      AssertFatal(index_4msb < 4, "38.213 Table 13-9 4 MSB out of range\n");
+      if (index_4msb >= 4) {
+        LOG_E(NR_MAC, "38.213 Table 13-9 4 MSB out of range\n");
+        return false;
+      }
       type0_PDCCH_CSS_config->type0_pdcch_ss_mux_pattern = 1;
       type0_PDCCH_CSS_config->num_rbs = table_38213_13_9_c2[index_4msb];
       type0_PDCCH_CSS_config->num_symbols = table_38213_13_9_c3[index_4msb];
       type0_PDCCH_CSS_config->rb_offset = table_38213_13_9_c4[index_4msb];
       break;
     case (NR_SubcarrierSpacing_kHz240 << 3) | NR_SubcarrierSpacing_kHz120:
-      AssertFatal(index_4msb < 8, "38.213 Table 13-10 4 MSB out of range\n");
+      if (index_4msb >= 8) {
+        LOG_E(NR_MAC, "38.213 Table 13-10 4 MSB out of range\n");
+        return false;
+      }
       if (index_4msb < 4) {
         type0_PDCCH_CSS_config->type0_pdcch_ss_mux_pattern = 1;
       } else if (index_4msb < 8) {
@@ -4038,7 +4065,10 @@ void get_type0_PDCCH_CSS_config_parameters(NR_Type0_PDCCH_CSS_config_t *type0_PD
 
     if((scs_ssb == NR_SubcarrierSpacing_kHz120) && (scs_pdcch == NR_SubcarrierSpacing_kHz60)) {
       //  38.213 Table 13-13
-      AssertFatal(index_4lsb == 0, "38.213 Table 13-13 4 LSB out of range\n");
+      if (index_4lsb != 0) {
+        LOG_E(NR_MAC, "38.213 Table 13-13 4 LSB out of range\n");
+        return false;
+      }
       //  PDCCH monitoring occasions (SFN and slot number) same as SSB frame-slot
       //                sfn_c = SFN_C_EQ_SFN_SSB;
       type0_PDCCH_CSS_config->slot = ssb_slot;
@@ -4060,7 +4090,10 @@ void get_type0_PDCCH_CSS_config_parameters(NR_Type0_PDCCH_CSS_config_t *type0_PD
       }
     } else if((scs_ssb == NR_SubcarrierSpacing_kHz240) && (scs_pdcch == NR_SubcarrierSpacing_kHz120)) {
       //  38.213 Table 13-14
-      AssertFatal(index_4lsb == 0, "38.213 Table 13-14 4 LSB out of range\n");
+      if (index_4lsb != 0) {
+        LOG_E(NR_MAC, "38.213 Table 13-14 4 LSB out of range\n");
+        return false;
+      }
       //  PDCCH monitoring occasions (SFN and slot number) same as SSB frame-slot
       //                sfn_c = SFN_C_EQ_SFN_SSB;
       type0_PDCCH_CSS_config->slot = ssb_slot;
@@ -4105,7 +4138,10 @@ void get_type0_PDCCH_CSS_config_parameters(NR_Type0_PDCCH_CSS_config_t *type0_PD
   if(type0_PDCCH_CSS_config->type0_pdcch_ss_mux_pattern == 3) {
     if((scs_ssb == NR_SubcarrierSpacing_kHz120) && (scs_pdcch == NR_SubcarrierSpacing_kHz120)) {
       //  38.213 Table 13-15
-      AssertFatal(index_4lsb == 0, "38.213 Table 13-15 4 LSB out of range\n");
+      if (index_4lsb != 0) {
+        LOG_E(NR_MAC, "38.213 Table 13-15 4 LSB out of range\n");
+        return false;
+      }
       //  PDCCH monitoring occasions (SFN and slot number) same as SSB frame-slot
       //                sfn_c = SFN_C_EQ_SFN_SSB;
       type0_PDCCH_CSS_config->slot = ssb_slot;
@@ -4131,19 +4167,19 @@ void get_type0_PDCCH_CSS_config_parameters(NR_Type0_PDCCH_CSS_config_t *type0_PD
     // SSB periodicity in slots
     type0_PDCCH_CSS_config->search_space_frame_period = ssb_period * slots_per_frame;
   }
-  AssertFatal(type0_PDCCH_CSS_config->slot != UINT_MAX, "type0_PDCCH_CSS_config slot not configured");
-
   type0_PDCCH_CSS_config->cset_start_rb = ssb_offset_point_a - type0_PDCCH_CSS_config->rb_offset;
-  AssertFatal(type0_PDCCH_CSS_config->cset_start_rb >= 0,
-              "Invalid CSET0 start PRB %d SSB offset point A %d RB offset %d\n",
-              type0_PDCCH_CSS_config->cset_start_rb,
-              ssb_offset_point_a,
-              type0_PDCCH_CSS_config->rb_offset);
-  AssertFatal(type0_PDCCH_CSS_config->cset_start_rb + type0_PDCCH_CSS_config->num_rbs <= grid_size,
-              "Invalid combination of start PRB %d and size %d of CSET0. Exceeds full BW %d\n",
-              type0_PDCCH_CSS_config->cset_start_rb,
-              type0_PDCCH_CSS_config->num_rbs,
-              grid_size);
+  if (type0_PDCCH_CSS_config->slot == UINT_MAX || type0_PDCCH_CSS_config->num_rbs <= 0 || type0_PDCCH_CSS_config->cset_start_rb < 0
+      || type0_PDCCH_CSS_config->cset_start_rb + type0_PDCCH_CSS_config->num_rbs > grid_size) {
+    LOG_E(NR_MAC,
+          "Invalid CSET0: start PRB %d, %d PRBs, SSB offset point A %d, RB offset %d, full BW %d\n",
+          type0_PDCCH_CSS_config->cset_start_rb,
+          type0_PDCCH_CSS_config->num_rbs,
+          ssb_offset_point_a,
+          type0_PDCCH_CSS_config->rb_offset,
+          grid_size);
+    return false;
+  }
+  return true;
 }
 
 void fill_coresetZero(NR_ControlResourceSet_t *coreset0, NR_Type0_PDCCH_CSS_config_t *type0_PDCCH_CSS_config)

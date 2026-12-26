@@ -96,7 +96,28 @@ static void set_tdd_config_nr_ue(fapi_nr_tdd_table_t *tdd_table, const frame_str
   }
 }
 
-static void config_common_ue_sa(NR_UE_MAC_INST_t *mac, NR_ServingCellConfigCommonSIB_t *scc, int cc_idP)
+// The carriers need the numerology of the SSB and a bandwidth of 38.101 table 5.3.2-1
+static bool is_carrier_supported(const NR_UE_MAC_INST_t *mac, const NR_SCS_SpecificCarrier_t *carrier)
+{
+  if (carrier->subcarrierSpacing == mac->numerology
+      && get_supported_band_index(carrier->subcarrierSpacing, mac->frequency_range, carrier->carrierBandwidth) >= 0)
+    return true;
+  LOG_E(NR_MAC,
+        "[UE %d] carrier with SCS %ld and %ld PRBs not supported (SSB SCS %d)\n",
+        mac->ue_id,
+        carrier->subcarrierSpacing,
+        carrier->carrierBandwidth,
+        mac->numerology);
+  return false;
+}
+
+static int get_ue_tdd_period_idx(const NR_UE_MAC_INST_t *mac)
+{
+  const int idx = mac->tdd_UL_DL_ConfigurationCommon ? get_tdd_period_idx(mac->tdd_UL_DL_ConfigurationCommon) : 0;
+  return idx < 0 ? NR_TDD_UL_DL_Pattern__dl_UL_TransmissionPeriodicity_ms10 : idx;
+}
+
+static bool config_common_ue_sa(NR_UE_MAC_INST_t *mac, NR_ServingCellConfigCommonSIB_t *scc, int cc_idP)
 {
   fapi_nr_config_request_t *cfg = &mac->phy_config.config_req;
   mac->phy_config.Mod_id = mac->ue_id;
@@ -106,10 +127,14 @@ static void config_common_ue_sa(NR_UE_MAC_INST_t *mac, NR_ServingCellConfigCommo
 
   // carrier config
   NR_FrequencyInfoDL_SIB_t *frequencyInfoDL = &scc->downlinkConfigCommon.frequencyInfoDL;
-  AssertFatal(frequencyInfoDL->frequencyBandList.list.array[0]->freqBandIndicatorNR, "Field mandatory present for DL in SIB1\n");
+  if (!frequencyInfoDL->frequencyBandList.list.array[0]->freqBandIndicatorNR
+      || !is_carrier_supported(mac, frequencyInfoDL->scs_SpecificCarrierList.list.array[0]) || !scc->uplinkConfigCommon
+      || !is_carrier_supported(mac, scc->uplinkConfigCommon->frequencyInfoUL.scs_SpecificCarrierList.list.array[0])
+      || !scc->uplinkConfigCommon->initialUplinkBWP.rach_ConfigCommon
+      || scc->uplinkConfigCommon->initialUplinkBWP.rach_ConfigCommon->present != NR_SetupRelease_RACH_ConfigCommon_PR_setup)
+    return false;
   mac->nr_band = *frequencyInfoDL->frequencyBandList.list.array[0]->freqBandIndicatorNR;
 
-  AssertFatal(mac->numerology == frequencyInfoDL->scs_SpecificCarrierList.list.array[0]->subcarrierSpacing, "DL and SSB subcarrierSpacing must be the same!\n");
   int bw_index = get_supported_band_index(frequencyInfoDL->scs_SpecificCarrierList.list.array[0]->subcarrierSpacing,
                                           mac->frequency_range,
                                           frequencyInfoDL->scs_SpecificCarrierList.list.array[0]->carrierBandwidth);
@@ -145,7 +170,6 @@ static void config_common_ue_sa(NR_UE_MAC_INST_t *mac, NR_ServingCellConfigCommo
   NR_FrequencyInfoUL_SIB_t *frequencyInfoUL = &scc->uplinkConfigCommon->frequencyInfoUL;
   mac->p_Max = frequencyInfoUL->p_Max ? *frequencyInfoUL->p_Max : INT_MIN;
 
-  AssertFatal(mac->numerology == frequencyInfoUL->scs_SpecificCarrierList.list.array[0]->subcarrierSpacing, "UL and SSB subcarrierSpacing must be the same!\n");
   bw_index = get_supported_band_index(frequencyInfoUL->scs_SpecificCarrierList.list.array[0]->subcarrierSpacing,
                                       mac->frequency_range,
                                       frequencyInfoUL->scs_SpecificCarrierList.list.array[0]->carrierBandwidth);
@@ -214,7 +238,7 @@ static void config_common_ue_sa(NR_UE_MAC_INST_t *mac, NR_ServingCellConfigCommo
     }
   }
 
-  int period_idx = mac->tdd_UL_DL_ConfigurationCommon ? get_tdd_period_idx(mac->tdd_UL_DL_ConfigurationCommon) : 0;
+  const int period_idx = get_ue_tdd_period_idx(mac);
   config_frame_structure(mac->numerology,
                          mac->tdd_UL_DL_ConfigurationCommon,
                          period_idx,
@@ -267,6 +291,7 @@ static void config_common_ue_sa(NR_UE_MAC_INST_t *mac, NR_ServingCellConfigCommo
                                                                 mac->frequency_range);
     //prach_fd_occasion->num_unused_root_sequences = ???
   }
+  return true;
 }
 
 // prepare data for orbit propagation based on SIB19 ephemeris data to be able to compute the round-trip-time between ue and sat
@@ -471,7 +496,10 @@ static void configure_ntn_ta(fapi_nr_ntn_config_t *ntn_ta,
 
   // epochTime_r17 must be present (this is assured by function `eval_epoch_time()`)
   const NR_EpochTime_r17_t *epoch_time_r17 = ntn_Config_r17->epochTime_r17;
-  AssertFatal(epoch_time_r17, "epoch_time_r17 should not be NULL here\n");
+  if (!epoch_time_r17) {
+    LOG_E(NR_MAC, "NTN-Config without epochTime ignored\n");
+    return;
+  }
   if (epoch_time_r17->sfn_r17 >= frame)
     ntn_ta->epoch_hfn = hfn;
   else
@@ -548,7 +576,7 @@ static void configure_ntn_ta(fapi_nr_ntn_config_t *ntn_ta,
   ntn_ta->params_changed = true;
 }
 
-static void config_common_ue(NR_UE_MAC_INST_t *mac, NR_ServingCellConfigCommon_t *scc, int cc_idP, int hfn, int frame)
+static bool config_common_ue(NR_UE_MAC_INST_t *mac, NR_ServingCellConfigCommon_t *scc, int cc_idP, int hfn, int frame)
 {
   fapi_nr_config_request_t *cfg = &mac->phy_config.config_req;
 
@@ -560,14 +588,18 @@ static void config_common_ue(NR_UE_MAC_INST_t *mac, NR_ServingCellConfigCommon_t
   LOG_D(MAC, "[UE %d] Entering UE Config Common\n", mac->ue_id);
   mac->numerology = *scc->ssbSubcarrierSpacing;
 
-  AssertFatal(scc->downlinkConfigCommon, "Not expecting downlinkConfigCommon to be NULL here\n");
+  if (!scc->downlinkConfigCommon) {
+    LOG_E(NR_MAC, "[UE %d] no downlinkConfigCommon\n", mac->ue_id);
+    return false;
+  }
   NR_FrequencyInfoDL_t *frequencyInfoDL = scc->downlinkConfigCommon->frequencyInfoDL;
   if (frequencyInfoDL) { // NeedM for inter-freq handover
     mac->nr_band = *frequencyInfoDL->frequencyBandList.list.array[0];
     frame_type = get_frame_type(mac->nr_band, mac->numerology);
     mac->frequency_range = get_freq_range_from_band(mac->nr_band);
 
-    AssertFatal(mac->numerology == frequencyInfoDL->scs_SpecificCarrierList.list.array[0]->subcarrierSpacing, "DL and SSB subcarrierSpacing must be the same!\n");
+    if (!is_carrier_supported(mac, frequencyInfoDL->scs_SpecificCarrierList.list.array[0]))
+      return false;
     int bw_index = get_supported_band_index(frequencyInfoDL->scs_SpecificCarrierList.list.array[0]->subcarrierSpacing,
                                             mac->frequency_range,
                                             frequencyInfoDL->scs_SpecificCarrierList.list.array[0]->carrierBandwidth);
@@ -600,7 +632,8 @@ static void config_common_ue(NR_UE_MAC_INST_t *mac, NR_ServingCellConfigCommon_t
     NR_FrequencyInfoUL_t *frequencyInfoUL = scc->uplinkConfigCommon->frequencyInfoUL;
     mac->p_Max = frequencyInfoUL->p_Max ? *frequencyInfoUL->p_Max : INT_MIN;
 
-    AssertFatal(mac->numerology == frequencyInfoUL->scs_SpecificCarrierList.list.array[0]->subcarrierSpacing, "UL and SSB subcarrierSpacing must be the same!\n");
+    if (!is_carrier_supported(mac, frequencyInfoUL->scs_SpecificCarrierList.list.array[0]))
+      return false;
     int bw_index = get_supported_band_index(frequencyInfoUL->scs_SpecificCarrierList.list.array[0]->subcarrierSpacing,
                                             mac->frequency_range,
                                             frequencyInfoUL->scs_SpecificCarrierList.list.array[0]->carrierBandwidth);
@@ -644,7 +677,9 @@ static void config_common_ue(NR_UE_MAC_INST_t *mac, NR_ServingCellConfigCommon_t
                                                                  frequencyInfoDL->absoluteFrequencyPointA,
                                                                  cfg->ssb_config.scs_common,
                                                                  mac->frequency_range);
-    cfg->ssb_table.ssb_period = *scc->ssb_periodicityServingCell;
+    // absent: the UE applies ms5 (38.331 ServingCellConfigCommon)
+    cfg->ssb_table.ssb_period = scc->ssb_periodicityServingCell ? *scc->ssb_periodicityServingCell
+                                                                : NR_ServingCellConfigCommon__ssb_periodicityServingCell_ms5;
     // NSA -> take ssb offset from SCS
     cfg->ssb_table.ssb_subcarrier_offset = get_ssb_subcarrier_offset(*frequencyInfoDL->absoluteFrequencySSB,
                                                                      frequencyInfoDL->absoluteFrequencyPointA,
@@ -673,7 +708,7 @@ static void config_common_ue(NR_UE_MAC_INST_t *mac, NR_ServingCellConfigCommon_t
     AssertFatal(1==0,"SSB bitmap size value %d undefined (allowed values 1,2,3) \n", scc->ssb_PositionsInBurst->present);
   }
 
-  int period_idx = mac->tdd_UL_DL_ConfigurationCommon ? get_tdd_period_idx(mac->tdd_UL_DL_ConfigurationCommon) : 0;
+  const int period_idx = get_ue_tdd_period_idx(mac);
   config_frame_structure(*scc->ssbSubcarrierSpacing,
                          mac->tdd_UL_DL_ConfigurationCommon,
                          period_idx,
@@ -747,6 +782,7 @@ static void config_common_ue(NR_UE_MAC_INST_t *mac, NR_ServingCellConfigCommon_t
   } else {
     asn1cFreeStruc(asn_DEF_NR_NTN_Config_r17, mac->sc_info.ntn_Config_r17);
   }
+  return true;
 }
 
 static void free_coreset(NR_ControlResourceSet_t *coreset)
@@ -791,17 +827,15 @@ NR_SearchSpace_t *get_common_search_space(const NR_UE_MAC_INST_t *mac, const NR_
   if (ss_id == 0)
     return mac->search_space_zero;
 
-  NR_SearchSpace_t *css = NULL;
   // if current DL BWP is not set, use first BWP
   const int bwp_id = mac->current_DL_BWP ? mac->current_DL_BWP->bwp_id : 0;
   for (int i = 0; i < mac->config_BWP_PDCCH[bwp_id].list_common_SS.count; i++) {
-    css = mac->config_BWP_PDCCH[bwp_id].list_common_SS.array[i];
-    if (css->searchSpaceId == ss_id) {
+    NR_SearchSpace_t *css = mac->config_BWP_PDCCH[bwp_id].list_common_SS.array[i];
+    if (css->searchSpaceId == ss_id)
       return css;
-    }
   }
-  AssertFatal(css, "Couldn't find CSS with Id %ld\n", ss_id);
-  return css;
+  LOG_E(NR_MAC, "Couldn't find CSS with Id %ld, using search space 0\n", ss_id);
+  return mac->search_space_zero;
 }
 
 static void update_ss(void *ue_ss_in, void *nw_ss_in)
@@ -1094,14 +1128,17 @@ static void nr_configure_lc_config(NR_UE_MAC_INST_t *mac,
   if (rb.type != NR_LCID_NONE)
     lc_info->rb = rb;
   lc_info->rb_suspended = false;
-  if (rb.type == NR_LCID_SRB && !mac_lc_config->ul_SpecificParameters) {
+  if (!mac_lc_config->ul_SpecificParameters) {
     // release configuration and reset to default
-    set_default_logicalchannelconfig(lc_info, rb.choice.srb_id);
+    if (lc_info->rb.type != NR_LCID_SRB)
+      LOG_E(NR_MAC, "LCID %ld: no UL parameters for a DRB, using the ones of SRB2\n", lc_info->lcid);
+    const NR_LogicalChannelIdentity_t lcid = lc_info->lcid;
+    set_default_logicalchannelconfig(lc_info, lc_info->rb.type == NR_LCID_SRB ? lc_info->rb.choice.srb_id : 2);
+    lc_info->lcid = lcid;
     // invalid LCGID to signal it is absent in the configuration
     lc_sched_info->LCGID = NR_INVALID_LCGID;
     return;
   }
-  AssertFatal(mac_lc_config->ul_SpecificParameters, "UL parameters shouldn't be NULL for DRBs\n");
   struct NR_LogicalChannelConfig__ul_SpecificParameters *ul_parm = mac_lc_config->ul_SpecificParameters;
   lc_info->priority = ul_parm->priority;
   lc_info->sr_id = ul_parm->schedulingRequestID ? *ul_parm->schedulingRequestID : -1;
@@ -1154,9 +1191,11 @@ static void configure_logicalChannelBearer(NR_UE_MAC_INST_t *mac,
         if (id == mac->lc_ordered_list.array[j]->lcid)
           break;
       }
-      if (j < mac->lc_ordered_list.count)
+      if (j < mac->lc_ordered_list.count) {
         asn_sequence_del(&mac->lc_ordered_list, j, 1);
-      else
+        if (mac->scheduling_info.regularBSR_trigger_lcid == id)
+          mac->scheduling_info.regularBSR_trigger_lcid = 0;
+      } else
         LOG_E(NR_MAC, "Element not present in the list, impossible to release\n");
     }
   }
@@ -1176,12 +1215,13 @@ static void configure_logicalChannelBearer(NR_UE_MAC_INST_t *mac,
         LOG_D(NR_MAC, "Logical channel %d is already established, Reconfiguring now\n", lc_identity);
         if (mac_lc_config != NULL)
           nr_configure_lc_config(mac, mac->lc_ordered_list.array[j], mac_lc_config, rb);
+      } else if (rb.type == NR_LCID_NONE || (rb.type == NR_LCID_DRB && !mac_lc_config)) {
+        LOG_E(NR_MAC, "LCID %d: incomplete RLC bearer configuration, not established\n", lc_identity);
       } else {
         /* setup of new LCID*/
         nr_lcordered_info_t *lc_info = calloc(1, sizeof(*lc_info));
         lc_info->lcid = lc_identity;
         LOG_D(NR_MAC, "Establishing the logical channel %d\n", lc_identity);
-        AssertFatal(rlc_bearer->servedRadioBearer, "servedRadioBearer should be present for LCID establishment\n");
         if (rlc_bearer->servedRadioBearer->present == NR_RLC_BearerConfig__servedRadioBearer_PR_srb_Identity) { /* SRB */
           NR_SRB_Identity_t srb_id = rlc_bearer->servedRadioBearer->choice.srb_Identity;
           if (mac_lc_config != NULL)
@@ -1189,7 +1229,6 @@ static void configure_logicalChannelBearer(NR_UE_MAC_INST_t *mac,
           else
             set_default_logicalchannelconfig(lc_info, srb_id);
         } else { /* DRB */
-          AssertFatal(mac_lc_config, "When establishing a DRB, LogicalChannelConfig should be mandatorily present\n");
           nr_configure_lc_config(mac, lc_info, mac_lc_config, rb);
         }
         ASN_SEQUENCE_ADD(&mac->lc_ordered_list, lc_info);
@@ -1238,7 +1277,8 @@ void nr_rrc_mac_sched_sib(module_id_t module_id, int sched_sib)
   if (sched_sib == 1) {
     bool const is_c0 = is_cset0_present(mac->frequency_range, mac->ssb_subcarrier_offset);
     mac->get_sib1 = is_c0;
-    AssertFatal(is_c0, "RRC scheduling SIB1 reception but MIB indicates no SIB1 present in current cell\n");
+    if (!is_c0)
+      LOG_E(NR_MAC, "[UE %d] no SIB1 on this cell according to its MIB, cannot camp on it\n", mac->ue_id);
   } else if (sched_sib > 1)
     mac->get_otherSI[sched_sib - 2] = true;
 
@@ -1362,7 +1402,7 @@ static void setup_puschconfig(NR_UE_MAC_INST_t *mac, NR_PUSCH_Config_t *source, 
   UPDATE_IE(target->tp_pi2BPSK, source->tp_pi2BPSK, long);
   if (source->uci_OnPUSCH) {
     if (source->uci_OnPUSCH->present == NR_SetupRelease_UCI_OnPUSCH_PR_release)
-      asn1cFreeStruc(asn_DEF_NR_UCI_OnPUSCH, target->uci_OnPUSCH);
+      asn1cFreeStruc(asn_DEF_NR_SetupRelease_UCI_OnPUSCH, target->uci_OnPUSCH);
     if (source->uci_OnPUSCH->present == NR_SetupRelease_UCI_OnPUSCH_PR_setup) {
       if (!target->uci_OnPUSCH) {
         target->uci_OnPUSCH = calloc(1, sizeof(*target->uci_OnPUSCH));
@@ -1526,9 +1566,9 @@ static void setup_pdschconfig(NR_PDSCH_Config_t *source, NR_PDSCH_Config_t *targ
     HANDLE_SETUPRELEASE_IE(target->p_ZP_CSI_RS_ResourceSet,
                            source->p_ZP_CSI_RS_ResourceSet,
                            NR_ZP_CSI_RS_ResourceSet_t,
-                           asn_DEF_NR_ZP_CSI_RS_ResourceSet);
-  AssertFatal(source->aperiodic_ZP_CSI_RS_ResourceSetsToAddModList == NULL, "Not handled\n");
-  AssertFatal(source->sp_ZP_CSI_RS_ResourceSetsToAddModList == NULL, "Not handled\n");
+                           asn_DEF_NR_SetupRelease_ZP_CSI_RS_ResourceSet);
+  if (source->aperiodic_ZP_CSI_RS_ResourceSetsToAddModList || source->sp_ZP_CSI_RS_ResourceSetsToAddModList)
+    LOG_E(NR_MAC, "aperiodic and semi-persistent ZP CSI-RS not supported, ignored\n");
   if (source->ext3) {
     if (!target->ext3)
       target->ext3 = calloc(1, sizeof(*target->ext3));
@@ -1665,10 +1705,13 @@ static void handle_aperiodic_srs_type(struct NR_SRS_ResourceSet__resourceType__a
   if (source->csi_RS)
     UPDATE_IE(target->csi_RS, source->csi_RS, NR_NZP_CSI_RS_ResourceId_t);
   UPDATE_IE(target->slotOffset, source->slotOffset, long);
-  if (source->ext1 && source->ext1->aperiodicSRS_ResourceTriggerList)
+  if (source->ext1 && source->ext1->aperiodicSRS_ResourceTriggerList) {
+    if (!target->ext1)
+      target->ext1 = calloc_or_fail(1, sizeof(*target->ext1));
     UPDATE_IE(target->ext1->aperiodicSRS_ResourceTriggerList,
               source->ext1->aperiodicSRS_ResourceTriggerList,
               struct NR_SRS_ResourceSet__resourceType__aperiodic__ext1__aperiodicSRS_ResourceTriggerList);
+  }
 }
 
 static void setup_srsresourceset(NR_UE_UL_BWP_t *bwp, NR_SRS_ResourceSet_t *target, NR_SRS_ResourceSet_t *source)
@@ -1831,7 +1874,8 @@ static void configure_dedicated_BWP_dl(NR_UE_MAC_INST_t *mac, int bwp_id, NR_BWP
       if (dl_dedicated->pdcch_Config->present == NR_SetupRelease_PDCCH_Config_PR_setup)
         configure_ss_coreset(pdcch, dl_dedicated->pdcch_Config->choice.setup);
     }
-    AssertFatal(!dl_dedicated->sps_Config, "SPS handling not implemented\n");
+    if (dl_dedicated->sps_Config)
+      LOG_E(NR_MAC, "SPS not supported, sps-Config ignored\n");
   }
 }
 
@@ -1867,7 +1911,8 @@ static void configure_dedicated_BWP_ul(NR_UE_MAC_INST_t *mac, int bwp_id, NR_BWP
         setup_srsconfig(bwp, ul_dedicated->srs_Config->choice.setup, bwp->srs_Config);
       }
     }
-    AssertFatal(!ul_dedicated->configuredGrantConfig, "configuredGrantConfig not supported\n");
+    if (ul_dedicated->configuredGrantConfig)
+      LOG_E(NR_MAC, "configured grants not supported, configuredGrantConfig ignored\n");
   }
 }
 
@@ -2273,7 +2318,13 @@ void nr_rrc_mac_config_req_sib1(module_id_t module_id, int cc_idP, NR_SIB1_t *si
   if (!dedicated_sib1) {
     UPDATE_IE(mac->tdd_UL_DL_ConfigurationCommon, scc->tdd_UL_DL_ConfigurationCommon, NR_TDD_UL_DL_ConfigCommon_t);
 
-    config_common_ue_sa(mac, scc, cc_idP);
+    if (!config_common_ue_sa(mac, scc, cc_idP)) {
+      LOG_E(NR_MAC, "[UE %d] the configuration in SIB1 is not supported, cell considered as barred\n", mac->ue_id);
+      mac->state = UE_BARRED;
+      ret = pthread_mutex_unlock(&mac->if_mutex);
+      AssertFatal(!ret, "mutex failed %d\n", ret);
+      return;
+    }
 
     // Build the list of all the valid/transmitted SSBs according to the config
     LOG_D(NR_MAC, "Build SSB list\n");
@@ -2337,9 +2388,10 @@ static void handle_reconfiguration_with_sync(NR_UE_MAC_INST_t *mac,
 
   RA_config_t *ra = &mac->ra;
   bool is_cfra = false;
-  if (reconfWithSync->rach_ConfigDedicated) {
-    AssertFatal(reconfWithSync->rach_ConfigDedicated->present == NR_ReconfigurationWithSync__rach_ConfigDedicated_PR_uplink,
-                "RACH on supplementaryUplink not supported\n");
+  if (reconfWithSync->rach_ConfigDedicated
+      && reconfWithSync->rach_ConfigDedicated->present != NR_ReconfigurationWithSync__rach_ConfigDedicated_PR_uplink)
+    LOG_E(NR_MAC, "RACH on supplementaryUplink not supported, contention-based random access\n");
+  else if (reconfWithSync->rach_ConfigDedicated) {
     NR_RACH_ConfigDedicated_t *rach_ConfigDedicated = reconfWithSync->rach_ConfigDedicated->choice.uplink;
     if (rach_ConfigDedicated->cfra)
       is_cfra = true;
@@ -2359,7 +2411,10 @@ static void handle_reconfiguration_with_sync(NR_UE_MAC_INST_t *mac,
       mac->physCellId = *scc->physCellId;
     mac->dmrs_TypeA_Position = scc->dmrs_TypeA_Position;
     UPDATE_IE(mac->tdd_UL_DL_ConfigurationCommon, scc->tdd_UL_DL_ConfigurationCommon, NR_TDD_UL_DL_ConfigCommon_t);
-    config_common_ue(mac, scc, cc_idP, hfn, frame);
+    if (!config_common_ue(mac, scc, cc_idP, hfn, frame)) {
+      nr_mac_rrc_verification_failed(mac->ue_id);
+      return;
+    }
     // Build the list of all the valid/transmitted SSBs according to the config
     LOG_D(NR_MAC,"Build SSB list\n");
     build_ssb_list(mac);
@@ -2395,7 +2450,8 @@ static void configure_physicalcellgroup(NR_UE_MAC_INST_t *mac,
   mac->pdsch_HARQ_ACK_Codebook = phyConfig->pdsch_HARQ_ACK_Codebook;
   mac->harq_ACK_SpatialBundlingPUCCH = phyConfig->harq_ACK_SpatialBundlingPUCCH ? true : false;
   mac->harq_ACK_SpatialBundlingPUSCH = phyConfig->harq_ACK_SpatialBundlingPUSCH ? true : false;
-  AssertFatal(!phyConfig->ext1 || !phyConfig->ext1->mcs_C_RNTI, "Handling of mcs-C-RNTI not implemented\n");
+  if (phyConfig->ext1 && phyConfig->ext1->mcs_C_RNTI)
+    LOG_E(NR_MAC, "mcs-C-RNTI not supported, ignored\n");
   NR_P_Max_t *p_NR_FR1 = phyConfig->p_NR_FR1;
   NR_P_Max_t *p_UE_FR1 = phyConfig->ext1 ? phyConfig->ext1->p_UE_FR1 : NULL;
   if (p_NR_FR1 == NULL)
@@ -2681,7 +2737,8 @@ static void configure_maccellgroup(NR_UE_MAC_INST_t *mac, const NR_MAC_CellGroup
     phr_info->is_configured = mcg->phr_Config->choice.setup != NULL;
     if (phr_info->is_configured) {
       struct NR_PHR_Config *config = mcg->phr_Config->choice.setup;
-      AssertFatal(config->multiplePHR == 0, "mulitplePHR not supported");
+      if (config->multiplePHR)
+        LOG_E(NR_MAC, "multiplePHR not supported, ignored\n");
       phr_info->PathlossChange_db = config->phr_Tx_PowerFactorChange;
       const int periodic_timer_sf_enum_to_sf[] = {10, 20, 50, 100, 200, 500, 1000, UINT_MAX};
       int periodic_timer_sf = periodic_timer_sf_enum_to_sf[config->phr_PeriodicTimer];
@@ -2696,7 +2753,7 @@ static void configure_maccellgroup(NR_UE_MAC_INST_t *mac, const NR_MAC_CellGroup
   if (mcg->ext1 && mcg->ext1->dataInactivityTimer) {
     struct NR_SetupRelease_DataInactivityTimer *setup_release = mcg->ext1->dataInactivityTimer;
     if (setup_release->present == NR_SetupRelease_DataInactivityTimer_PR_release)
-      free(mac->data_inactivity_timer);
+      free_and_zero(mac->data_inactivity_timer);
     if (setup_release->present == NR_SetupRelease_DataInactivityTimer_PR_setup) {
       if (!mac->data_inactivity_timer)
         mac->data_inactivity_timer = calloc(1, sizeof(*mac->data_inactivity_timer));
@@ -2880,8 +2937,9 @@ static void configure_csiconfig(NR_UE_ServingCell_Info_t *sc_info,
 static void configure_servingcell_info(NR_UE_MAC_INST_t *mac, NR_ServingCellConfig_t *scd)
 {
   NR_UE_ServingCell_Info_t *sc_info = &mac->sc_info;
-  if (scd->csi_MeasConfig) {
+  if (scd->csi_MeasConfig)
     configure_csiconfig(sc_info, scd->csi_MeasConfig, mac->ue_id);
+  if (scd->csi_MeasConfig && sc_info->csi_MeasConfig) {
     compute_csi_bitlen(sc_info->csi_MeasConfig, mac->csi_report_template);
     const struct NR_CSI_MeasConfig__csi_ReportConfigToAddModList *reports = sc_info->csi_MeasConfig->csi_ReportConfigToAddModList;
     for (int i = 0; reports && i < reports->list.count; i++) {
@@ -3038,13 +3096,13 @@ void release_PUCCH_SRS(NR_UE_MAC_INST_t *mac)
   for (int bwp = 0; bwp < mac->ul_BWPs.count; bwp++) {
     // release SchedulingRequestResourceConfig instances configured in PUCCH-Config
     NR_PUCCH_Config_t *pucch_Config = mac->ul_BWPs.array[bwp]->pucch_Config;
-    if (pucch_Config)
+    if (pucch_Config && pucch_Config->schedulingRequestResourceToAddModList)
       for (int j = pucch_Config->schedulingRequestResourceToAddModList->list.count; j > 0 ; j--)
         asn_sequence_del(&pucch_Config->schedulingRequestResourceToAddModList->list, j - 1, 1);
     // release SRS-Resource instances configured in SRS-Config
     // TODO not clear if only SRS-Resources or also the ResourceSet should be released
     NR_SRS_Config_t *srs_Config = mac->ul_BWPs.array[bwp]->srs_Config;
-    if (srs_Config)
+    if (srs_Config && srs_Config->srs_ResourceToAddModList)
       for (int j = srs_Config->srs_ResourceToAddModList->list.count; j > 0 ; j--)
         asn_sequence_del(&srs_Config->srs_ResourceToAddModList->list, j - 1, 1);
   }
@@ -3055,6 +3113,8 @@ void release_dl_BWP(NR_UE_MAC_INST_t *mac, int index)
   NR_UE_DL_BWP_t *bwp = mac->dl_BWPs.array[index];
   int bwp_id = bwp->bwp_id;
   asn_sequence_del(&mac->dl_BWPs, index, 0);
+  if (mac->current_DL_BWP == bwp) // the network can release the active BWP
+    mac->current_DL_BWP = get_dl_bwp_structure(mac, 0, false);
 
   free(bwp->cyclicprefix);
   asn1cFreeStruc(asn_DEF_NR_PDSCH_TimeDomainResourceAllocationList, bwp->tdaList_Common);
@@ -3071,6 +3131,8 @@ void release_ul_BWP(NR_UE_MAC_INST_t *mac, int index)
 {
   NR_UE_UL_BWP_t *bwp = mac->ul_BWPs.array[index];
   asn_sequence_del(&mac->ul_BWPs, index, 0);
+  if (mac->current_UL_BWP == bwp) // the network can release the active BWP
+    mac->current_UL_BWP = get_ul_bwp_structure(mac, 0, false);
 
   free(bwp->cyclicprefix);
   asn1cFreeStruc(asn_DEF_NR_RACH_ConfigCommon, bwp->rach_ConfigCommon);
@@ -3104,8 +3166,11 @@ static void configure_BWPs(NR_UE_MAC_INST_t *mac, NR_ServingCellConfig_t *scd)
     }
   }
   if (scd->firstActiveDownlinkBWP_Id) {
-    mac->current_DL_BWP = get_dl_bwp_structure(mac, *scd->firstActiveDownlinkBWP_Id, false);
-    AssertFatal(mac->current_DL_BWP, "Couldn't find DL-BWP %ld\n", *scd->firstActiveDownlinkBWP_Id);
+    NR_UE_DL_BWP_t *bwp = get_dl_bwp_structure(mac, *scd->firstActiveDownlinkBWP_Id, false);
+    if (bwp)
+      mac->current_DL_BWP = bwp;
+    else
+      LOG_E(NR_MAC, "Couldn't find DL-BWP %ld\n", *scd->firstActiveDownlinkBWP_Id);
   }
 
   if (scd->uplinkConfig) {
@@ -3126,8 +3191,11 @@ static void configure_BWPs(NR_UE_MAC_INST_t *mac, NR_ServingCellConfig_t *scd)
       }
     }
     if (scd->uplinkConfig->firstActiveUplinkBWP_Id) {
-      mac->current_UL_BWP = get_ul_bwp_structure(mac, *scd->uplinkConfig->firstActiveUplinkBWP_Id, false);
-      AssertFatal(mac->current_UL_BWP, "Couldn't find UL-BWP %ld\n", *scd->uplinkConfig->firstActiveUplinkBWP_Id);
+      NR_UE_UL_BWP_t *bwp = get_ul_bwp_structure(mac, *scd->uplinkConfig->firstActiveUplinkBWP_Id, false);
+      if (bwp)
+        mac->current_UL_BWP = bwp;
+      else
+        LOG_E(NR_MAC, "Couldn't find UL-BWP %ld\n", *scd->uplinkConfig->firstActiveUplinkBWP_Id);
     }
   }
 }

@@ -190,19 +190,20 @@ void schedule_nr_mib(nr_cell_sched_t *cell, frame_t frameP, slot_t slotP, nfapi_
                        cell->radio_config.spatial_stream_index[beam.idx]);
           fill_ssb_vrb_map(cc, prb_offset, ssbSubcarrierOffset, ssb_start_symbol, 0, beam.idx);
           if (IS_SA_MODE(get_softmodem_params())) {
-            get_type0_PDCCH_CSS_config_parameters(&cell->type0_PDCCH_CSS_config[i_ssb],
-                                                  frameP,
-                                                  mib,
-                                                  slots_per_frame,
-                                                  ssbSubcarrierOffset,
-                                                  ssb_start_symbol,
-                                                  scs,
-                                                  frequency_range,
-                                                  band,
-                                                  bw,
-                                                  i_ssb,
-                                                  ssb_frame_periodicity,
-                                                  prb_offset);
+            const bool valid = get_type0_PDCCH_CSS_config_parameters(&cell->type0_PDCCH_CSS_config[i_ssb],
+                                                                     frameP,
+                                                                     mib,
+                                                                     slots_per_frame,
+                                                                     ssbSubcarrierOffset,
+                                                                     ssb_start_symbol,
+                                                                     scs,
+                                                                     frequency_range,
+                                                                     band,
+                                                                     bw,
+                                                                     i_ssb,
+                                                                     ssb_frame_periodicity,
+                                                                     prb_offset);
+            AssertFatal(valid, "wrong PDCCH configuration of SIB1\n");
             cell->type0_PDCCH_CSS_config[i_ssb].active = true;
           }
         }

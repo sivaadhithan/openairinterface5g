@@ -74,7 +74,6 @@ static NR_ControlResourceSet_t *ue_get_coreset(const NR_BWP_PDCCH_t *config, con
       break;
     }
   }
-  AssertFatal(coreset, "Couldn't find coreset with id %d\n", coreset_id);
   return coreset;
 }
 
@@ -88,6 +87,15 @@ static void config_dci_pdu(NR_UE_MAC_INST_t *mac,
     LOG_E(MAC, "Incoherent call to dci configuration while mib decode not yet available\n");
     return;
   }
+  if (dl_config->number_pdus >= FAPI_NR_DL_CONFIG_LIST_NUM) {
+    LOG_E(NR_MAC, "too many DL PDUs in slot %d, search space %ld not monitored\n", slot, ss->searchSpaceId);
+    return;
+  }
+  if (ss->searchSpaceType->present == NR_SearchSpace__searchSpaceType_PR_common
+      && !ss->searchSpaceType->choice.common->dci_Format0_0_AndFormat1_0) {
+    LOG_D(NR_MAC_DCI, "search space %ld: only formats 0_0 and 1_0 supported in a common one\n", ss->searchSpaceId);
+    return;
+  }
   const NR_UE_DL_BWP_t *current_DL_BWP = mac->current_DL_BWP;
   const NR_UE_UL_BWP_t *current_UL_BWP = mac->current_UL_BWP;
   NR_BWP_Id_t dl_bwp_id = current_DL_BWP ? current_DL_BWP->bwp_id : 0;
@@ -99,6 +107,10 @@ static void config_dci_pdu(NR_UE_MAC_INST_t *mac,
   NR_ControlResourceSet_t *coreset;
   if(coreset_id > 0) {
     coreset = ue_get_coreset(pdcch_config, coreset_id);
+    if (!coreset) {
+      LOG_E(NR_MAC, "Couldn't find coreset with id %d\n", coreset_id);
+      return;
+    }
     rel15->coreset.CoreSetType = NFAPI_NR_CSET_CONFIG_PDCCH_CONFIG;
     if (coreset->ext1 && coreset->ext1->rb_Offset_r16)
       rel15->coreset.rb_offset = *coreset->ext1->rb_Offset_r16;
@@ -157,8 +169,6 @@ static void config_dci_pdu(NR_UE_MAC_INST_t *mac,
     }
   }
   else { // common
-    AssertFatal(ss->searchSpaceType->choice.common->dci_Format0_0_AndFormat1_0,
-                "Only supporting format 10 and 00 for common SS\n");
     dci_format[0] = NR_DL_DCI_FORMAT_1_0;
     dci_format[1] = NR_UL_DCI_FORMAT_0_0;
   }
@@ -510,8 +520,11 @@ void update_pdcch_config(NR_UE_MAC_INST_t *mac)
     ssb_sc_offset_norm = mac->ssb_subcarrier_offset;
   uint16_t ssb_offset_point_a = (mac->ssb_start_subcarrier - ssb_sc_offset_norm) / 12;
   int ssb_start_symbol = get_ssb_start_symbol(mac->nr_band, scs, mac->mib_ssb);
-  if (mac->mib)
-    get_type0_PDCCH_CSS_config_parameters(
+  if (!mac->mib) {
+    LOG_E(MAC, "Call update_pdcch_config( but no mib\n");
+    return;
+  }
+  const bool valid = get_type0_PDCCH_CSS_config_parameters(
         &mac->type0_PDCCH_CSS_config,
         mac->mib_frame,
         mac->mib,
@@ -525,8 +538,11 @@ void update_pdcch_config(NR_UE_MAC_INST_t *mac)
         mac->mib_ssb,
         1, // If the UE is not configured with a periodicity, the UE assumes a periodicity of a half frame
         ssb_offset_point_a);
-  else
-    LOG_E(MAC, "Call update_pdcch_config( but no mib\n");
+  if (!valid) { // CORESET#0 and search space 0 are kept
+    LOG_E(NR_MAC, "[UE %d] wrong pdcch-ConfigSIB1 in the MIB, no SIB1 on this cell\n", mac->ue_id);
+    mac->get_sib1 = false;
+    return;
+  }
   if (mac->search_space_zero == NULL)
     mac->search_space_zero = calloc(1, sizeof(*mac->search_space_zero));
   if (mac->coreset0 == NULL)
