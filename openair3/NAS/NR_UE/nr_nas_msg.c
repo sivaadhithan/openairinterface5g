@@ -330,15 +330,26 @@ error:
 
 static security_state_t nas_security_rx_process(nr_ue_nas_t *nas, byte_array_t buffer)
 {
-  if (nas->security_container == NULL)
-    return NAS_SECURITY_NO_SECURITY_CONTEXT;
-
   if (buffer.len < sizeof(fgmm_msg_header_t)) {
     LOG_E(NAS, "Invalid buffer length = %ld: must hold at least a plain 5GMM header\n", buffer.len);
     return NAS_SECURITY_BAD_INPUT;
   }
   int security_type = buffer.buf[1];
   LOG_D(NAS, "Security type is: %s\n", print_info(security_type, security_header_type_s, sizeofArray(security_header_type_s)));
+
+  if (nas->security_container == NULL && security_type != PLAIN_5GS_MSG && security_type != INTEGRITY_PROTECTED_WITH_NEW_SECU_CTX) {
+    /* The network has a context that the UE lost: nothing to check the message with. Accept a reject, as if it was
+       unprotected (24.501 4.4.4.2), otherwise the UE waits for its timers. It cannot be read if it is ciphered. */
+    const int header_len = SECURITY_PROTECTED_5GS_NAS_MESSAGE_HEADER_LENGTH;
+    if (buffer.len >= header_len + sizeof(fgmm_msg_header_t)) {
+      const byte_array_t plain = {.buf = buffer.buf + header_len, .len = buffer.len - header_len};
+      const fgs_nas_msg_t msg_type = get_msg_type(plain.buf, plain.len);
+      if ((msg_type == FGS_REGISTRATION_REJECT || msg_type == FGS_SERVICE_REJECT) && unprotected_allowed(plain, msg_type))
+        return NAS_SECURITY_UNPROTECTED;
+    }
+    LOG_E(NAS, "[UE %ld] protected NAS message without a security context\n", nas->UE_id);
+    return NAS_SECURITY_BAD_INPUT;
+  }
 
   switch (security_type) {
     case PLAIN_5GS_MSG: {
@@ -348,14 +359,14 @@ static security_state_t nas_security_rx_process(nr_ue_nas_t *nas, byte_array_t b
     }
     case INTEGRITY_PROTECTED_WITH_NEW_SECU_CTX:
       /* a Security Mode Command: handle_security_mode_command() checks it with the new context and replaces the
-         current one only if it passes (24.501 5.4.2.5: a rejected command leaves the current context in use) */
-      return NAS_SECURITY_NO_SECURITY_CONTEXT;
+         current one only if it passes (24.501 5.4.2.5: a rejected command leaves the current context in use).
+         Nothing checks another message: discard it (24.501 9.3.1, table 9.3.1) */
+      return get_msg_type(buffer.buf, buffer.len) == FGS_SECURITY_MODE_COMMAND ? NAS_SECURITY_NO_SECURITY_CONTEXT
+                                                                               : NAS_SECURITY_BAD_INPUT;
       break;
     case INTEGRITY_PROTECTED:
     case INTEGRITY_PROTECTED_AND_CIPHERED_WITH_NEW_SECU_CTX:
       /* only accept "integrity protected and ciphered" messages */
-      if (buffer.buf[6] == 0)
-        LOG_E(NAS, "Received nas_count_dl = %d\n", buffer.buf[6]);
       LOG_E(NAS, "todo: unhandled security type %s (buffer.buf[1] = %d)\n", security_header_type_s[buffer.buf[1]].text, buffer.buf[1]);
       return NAS_SECURITY_BAD_INPUT;
       break;
@@ -1283,6 +1294,11 @@ static void generateAuthenticationFailure(as_nas_info_t *initialNasMsg, cause_id
 static void handle_fgmm_authentication_request(nr_ue_nas_t *nas, as_nas_info_t *initialNasMsg, byte_array_t *buffer)
 {
   LOG_D(NAS, "Received NAS Authentication Request\n");
+  /* 24.501 table 8.2.1.1, with an ABBA of 2 octets: RAND (IEI 0x21, 16 octets) then AUTN (IEI 0x20, length 16) */
+  if (buffer->len < 8 + 16 + 2 + 16 || buffer->buf[7] != 0x21 || buffer->buf[24] != 0x20 || buffer->buf[25] != 16) {
+    LOG_E(NAS, "Authentication Request without RAND and AUTN (only 5G AKA is supported): ignored\n");
+    return;
+  }
   fgs_authentication_request_t msg = {0};
   int size = 0;
   int decoded = 0;
@@ -1320,12 +1336,6 @@ static void handle_fgmm_authentication_request(nr_ue_nas_t *nas, as_nas_info_t *
   if (remote_sim_enabled()) {
     /* todo: try to use decode_authentication_parameter_autn() */
     uint8_t *autn = buffer->buf + 8 + 16 + 2;
-    /* 0x20 is Element ID of AUTN, the length has to be 16, enough bytes must be present */
-    if (buffer->len < 8 + 16 + 2 + 16 || autn[-2] != 0x20 || autn[-1] != 16) {
-      LOG_E(SIM, "problem with AUTN in Authentication Request\n");
-      failure_cause = Protocol_error_unspecified;
-      goto authenticate_error;
-    }
     auth_res = remote_sim_authenticate(nas->security.rand, autn);
     switch (auth_res.type) {
       case AUTHENTICATE_SUCCESS:
@@ -1582,6 +1592,11 @@ static void handle_security_mode_command(nr_ue_nas_t *nas, as_nas_info_t *initia
 
   int ciphering_algorithm = (pdu[10] >> 4) & 0x0f;
   int integrity_algorithm = pdu[10] & 0x0f;
+  if (ciphering_algorithm > EEA2_128_ALG_ID || integrity_algorithm == EIA0_ALG_ID || integrity_algorithm > EIA2_128_ALG_ID) {
+    LOG_E(NAS, "Security Mode Command with ciphering NEA%d, integrity NIA%d: not supported\n", ciphering_algorithm, integrity_algorithm);
+    generateSecurityModeReject(nas, initialNasMsg, Security_mode_rejected_unspecified);
+    return;
+  }
 
   uint8_t *kamf = nas->security.kamf;
   uint8_t knas_enc[sizeof(nas->security.knas_enc)];
@@ -1603,11 +1618,6 @@ static void handle_security_mode_command(nr_ue_nas_t *nas, as_nas_info_t *initia
   }
   printf("\n");
 
-  if (integrity_algorithm == EIA0_ALG_ID) {
-    LOG_E(NAS, "Rejecting Invalid NULL integrity %d for 5G!\n", integrity_algorithm);
-    generateSecurityModeReject(nas, initialNasMsg, Security_mode_rejected_unspecified);
-    return;
-  }
   stream_security_container_t *new_ctx =
       stream_security_container_init(ciphering_algorithm, integrity_algorithm, knas_enc, knas_int);
   if (new_ctx == NULL) {
@@ -1931,7 +1941,11 @@ static void handle_pdu_session_accept(nr_ue_nas_t *nas, uint8_t *pdu_buffer, uin
   size += decoded;
 
   // decode PDU Session Establishment Accept
-  if (!decode_pdu_session_establishment_accept_msg(&msg, pdu_buffer + size, msg_length)) {
+  if (iei_len < decoded || size + (iei_len - decoded) > msg_length) {
+    LOG_E(NAS, "Invalid payload container length in PDU Session Establishment Accept\n");
+    return;
+  }
+  if (decode_pdu_session_establishment_accept_msg(&msg, pdu_buffer + size, iei_len - decoded) < 0) {
     LOG_E(NAS, "decode_pdu_session_establishment_accept_msg failure\n");
     return;
   }
@@ -1945,9 +1959,7 @@ static void handle_pdu_session_accept(nr_ue_nas_t *nas, uint8_t *pdu_buffer, uin
     return;
   }
 
-  AssertFatal(sm_header.pdu_session_id > 0 && sm_header.pdu_session_id < MAX_NUM_PSI,
-              "invalid PDU session ID %d\n",
-              sm_header.pdu_session_id);
+  // get_pdu_session_config() found it in the configuration: in 1..MAX_NUM_PSI - 1
   nas_ue_pdu_tun_t *t = &nas->pdu_tun[sm_header.pdu_session_id];
 
   // Set QFI before starting UE interface thread to avoid early SDUs using 0-initialized QFI.
@@ -2115,6 +2127,12 @@ static void handle_pdu_session_modification_command(nr_ue_nas_t *nas, uint8_t *p
     return;
   }
   size += decoded;
+
+  if (sm_header.pdu_session_id < 1 || sm_header.pdu_session_id >= MAX_NUM_PSI
+      || nas->psi_status[sm_header.pdu_session_id] == PDU_SESSION_INACTIVE) {
+    LOG_E(NAS, "PDU Session Modification Command for PDU session %d, not active: ignored\n", sm_header.pdu_session_id);
+    return;
+  }
 
   // decode PDU Session Modification Command
   if (iei_len < decoded || size + (iei_len - decoded) > msg_length) {
@@ -2555,10 +2573,12 @@ void *nas_nrue_task(void *args_p)
 
 static void process_guti(Guti5GSMobileIdentity_t *guti, nr_ue_nas_t *nas)
 {
-  AssertFatal(guti->typeofidentity == FGS_MOBILE_IDENTITY_5G_GUTI,
-              "registration accept 5GS Mobile Identity is not GUTI, but %d\n",
-              guti->typeofidentity);
-  nas->guti = malloc_or_fail(sizeof(*nas->guti));
+  if (guti->typeofidentity != FGS_MOBILE_IDENTITY_5G_GUTI) {
+    LOG_E(NAS, "5GS Mobile Identity is not GUTI, but %d: ignored\n", guti->typeofidentity);
+    return;
+  }
+  if (!nas->guti)
+    nas->guti = malloc_or_fail(sizeof(*nas->guti));
   *nas->guti = *guti;
 }
 
@@ -2673,9 +2693,9 @@ static void handle_configuration_update_command(nr_ue_nas_t *nas,
     return;
   }
   if (msg.guti) {
-    free(nas->guti);
     process_guti(&msg.guti->guti, nas);
-    send_nas_5gmm_ind(nas->UE_id, nas->guti);
+    if (nas->guti)
+      send_nas_5gmm_ind(nas->UE_id, nas->guti);
   }
   LOG_I(NAS,
         "Configuration Update Command: acknowledgement %srequested%s\n",
@@ -2799,6 +2819,7 @@ static void handle_service_reject(nr_ue_nas_t *nas, const byte_array_t *buffer)
   fgs_service_reject_msg_t msg = {0};
   if (decode_fgs_service_reject(&msg, &ba) < 0) {
     LOG_E(NAS, "Service Reject: failed to decode NAS message body\n");
+    free_fgs_service_reject(&msg);
     return;
   }
   // Extract timer t3448 in seconds (optional IE)
@@ -2806,6 +2827,7 @@ static void handle_service_reject(nr_ue_nas_t *nas, const byte_array_t *buffer)
   // Extract timer t3446 in seconds (optional IE)
   nas->t3446 = process_gprs_timer(msg.t3446);
   LOG_E(NAS, "Received NAS Service Reject message with cause %s\n", print_info(msg.cause, fgmm_cause_s, sizeofArray(fgmm_cause_s)));
+  free_fgs_service_reject(&msg);
   /* Retrying the Service Request would loop forever, and re-registering is not supported:
    * terminate as after a Registration Reject. */
   LOG_E(NAS, "Service Reject: cannot connect, exiting\n");
@@ -2981,6 +3003,7 @@ void *nas_nrue(void *args_p)
         security_state_t security_state = nas_security_rx_process(nas, ba);
         if (security_state > NAS_SECURITY_INTEGRITY_PASSED) {
           LOG_E(NAS, "NAS integrity failed, discard incoming message: security state is %s\n", security_state_info[security_state].text);
+          free_byte_array(ba);
           break;
         }
 
@@ -3068,6 +3091,7 @@ void *nas_nrue(void *args_p)
         security_state_t security_state = nas_security_rx_process(nas, buffer);
         if (security_state > NAS_SECURITY_INTEGRITY_PASSED) {
           LOG_E(NAS, "NAS integrity failed, discard incoming message\n");
+          free(pdu_buffer);
           break;
         }
 

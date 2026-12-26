@@ -19,11 +19,36 @@ int decode_pdu_session_modification_command(pdu_session_modification_command_msg
                                             uint32_t msg_length)
 {
   uint8_t *curPtr = buffer;
+  uint8_t *end = buffer + msg_length;
 
   /* All IEs are optional in PDU Session Modification Command */
-  while (curPtr < buffer + msg_length) {
+  while (curPtr < end) {
     uint8_t psmc_iei = *curPtr++;
     LOG_T(NAS, "PDU SESSION MODIFICATION COMMAND - Received IEI 0x%02x\n", psmc_iei);
+    // length of the value, after the length field if any
+    int len = 0;
+    switch (psmc_iei) {
+      case IEI_MOD_5GSM_CAUSE:
+      case IEI_MOD_RQ_TIMER_VALUE:
+        len = 1;
+        break;
+      case IEI_MOD_SESSION_AMBR: // one octet of length, six of contents
+        len = curPtr < end && *curPtr == 6 ? 7 : -1;
+        break;
+      case IEI_MOD_AUTH_QOS_RULES:
+      case IEI_MOD_MAPPED_EPS:
+      case IEI_MOD_AUTH_QOS_DESC:
+      case IEI_MOD_EXT_CONF_OPT:
+        len = get_len_lv_e(curPtr, end - curPtr);
+        curPtr += len < 0 ? 0 : sizeof(uint16_t);
+        break;
+      default:
+        break;
+    }
+    if (len < 0 || len > end - curPtr) {
+      LOG_E(NAS, "PDU Session Modification Command: IE 0x%02x longer than the message\n", psmc_iei);
+      return -1;
+    }
 
     switch (psmc_iei) {
       case IEI_MOD_5GSM_CAUSE:
@@ -59,19 +84,16 @@ int decode_pdu_session_modification_command(pdu_session_modification_command_msg
 
       case IEI_MOD_AUTH_QOS_RULES: {
         auth_qos_rule_t *qos_rules = &psmc_msg->qos_rules;
-        // Length of the rule IEs (2 octets)
-        GET_SHORT(curPtr, qos_rules->length);
-        curPtr += sizeof(qos_rules->length);
+        qos_rules->length = len;
+        uint8_t *rules_end = curPtr + len;
 
         /* Decode rule IEs as long as the total length of all IEs is not reached */
-        uint16_t rules_tot_len = 0;
         int rule_idx = 0;
 
-        while (rules_tot_len < qos_rules->length && rule_idx < MAX_NUM_QOS_RULES) {
-          qos_rules->rule[rule_idx] = decode_qos_rule(curPtr);
-
-          uint16_t rule_len = get_len_qos_rule(&qos_rules->rule[rule_idx]);
-          rules_tot_len += rule_len;
+        while (curPtr < rules_end && rule_idx < MAX_NUM_QOS_RULES) {
+          const int rule_len = decode_qos_rule(curPtr, rules_end - curPtr, &qos_rules->rule[rule_idx]);
+          if (rule_len < 0)
+            return -1;
           curPtr += rule_len;
 
           LOG_I(NAS,
@@ -84,31 +106,27 @@ int decode_pdu_session_modification_command(pdu_session_modification_command_msg
                 qos_rules->rule[rule_idx].num_packet_filters);
           rule_idx++;
         }
+        curPtr = rules_end;
         psmc_msg->qos_rules.num_rules = rule_idx;
         psmc_msg->qos_rules_present = true;
         break;
       }
 
-      case IEI_MOD_MAPPED_EPS: {
-        uint16_t mapped_eps_length = 0;
-        GET_SHORT(curPtr, mapped_eps_length);
-        curPtr += (mapped_eps_length + sizeof(mapped_eps_length));
+      case IEI_MOD_MAPPED_EPS:
+        curPtr += len;
         break;
-      }
 
-      case IEI_MOD_AUTH_QOS_DESC: {
-        GET_SHORT(curPtr, psmc_msg->qos_fd_ie.length);
-        curPtr += (psmc_msg->qos_fd_ie.length + sizeof(psmc_msg->qos_fd_ie.length));
+      case IEI_MOD_AUTH_QOS_DESC:
+        psmc_msg->qos_fd_ie.length = len;
         psmc_msg->qos_fd_present = true;
+        curPtr += len;
         break;
-      }
 
-      case IEI_MOD_EXT_CONF_OPT: {
-        GET_SHORT(curPtr, psmc_msg->ext_pp_ie.length);
-        curPtr += (psmc_msg->ext_pp_ie.length + sizeof(psmc_msg->ext_pp_ie.length));
+      case IEI_MOD_EXT_CONF_OPT:
+        psmc_msg->ext_pp_ie.length = len;
         psmc_msg->ext_pp_present = true;
+        curPtr += len;
         break;
-      }
 
       default:
         LOG_W(NAS, "PDU SESSION MODIFICATION COMMAND - Unknown IEI 0x%02x\n", psmc_iei);

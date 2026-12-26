@@ -7,46 +7,54 @@
 #include "common/utils/LOG/log.h"
 #include "fgs_nas_utils.h"
 
-/**
- * @brief Returns the size of the single QoS rule IE
- */
-uint16_t get_len_qos_rule(qos_rule_t *rule)
+int get_len_lv_e(const uint8_t *buf, int len)
 {
-  return rule->length + sizeof(rule->id) + sizeof(rule->length);
+  uint16_t value_len = 0;
+  if (len < (int)sizeof(value_len))
+    return -1;
+  GET_SHORT(buf, value_len);
+  return value_len <= len - (int)sizeof(value_len) ? value_len : -1;
 }
 
 /**
  * @brief Decode QoS Rule (9.11.4.13 of 3GPP TS 24.501)
  */
-qos_rule_t decode_qos_rule(uint8_t *buf)
+int decode_qos_rule(uint8_t *buf, int len, qos_rule_t *qos_rule)
 {
-  qos_rule_t qos_rule = {0};
+  *qos_rule = (qos_rule_t){0};
 
+  // the rule identifier, then the length of the rule, which holds at least the operation code
+  const int rule_len = get_len_lv_e(buf + 1, len - 1);
+  if (rule_len < 1) {
+    LOG_E(NAS, "QoS rule longer than the message or empty\n");
+    return -1;
+  }
   // octet 4
-  qos_rule.id = *buf++;
+  qos_rule->id = *buf++;
   // octet 5 - 6
-  GET_SHORT(buf, qos_rule.length);
-  buf += sizeof(qos_rule.length);
-  uint8_t *rule_end = buf + qos_rule.length;
+  qos_rule->length = rule_len;
+  buf += sizeof(qos_rule->length);
+  uint8_t *rule_end = buf + rule_len;
+  const int total_len = sizeof(qos_rule->id) + sizeof(qos_rule->length) + rule_len;
 
   // octet 7
-  qos_rule.oc = (*(buf) & 0xE0) >> 5;
-  qos_rule.dqr = (*(buf) & 0x10) >> 4;
-  qos_rule.nb_pf = *buf++ & 0x0F;
+  qos_rule->oc = (*(buf) & 0xE0) >> 5;
+  qos_rule->dqr = (*(buf) & 0x10) >> 4;
+  qos_rule->nb_pf = *buf++ & 0x0F;
 
   // octet 8 - m: decode packet filters
-  for (int i = 0; i < qos_rule.nb_pf; i++) {
-    if (qos_rule.oc == ROC_CREATE_NEW_QOS_RULE || qos_rule.oc == ROC_MODIFY_QOS_RULE_ADD_PF
-        || qos_rule.oc == ROC_MODIFY_QOS_RULE_REPLACE_PF) {
+  for (int i = 0; i < qos_rule->nb_pf; i++) {
+    if (qos_rule->oc == ROC_CREATE_NEW_QOS_RULE || qos_rule->oc == ROC_MODIFY_QOS_RULE_ADD_PF
+        || qos_rule->oc == ROC_MODIFY_QOS_RULE_REPLACE_PF) {
       if (buf >= rule_end) {
-        LOG_W(NAS, "QoS rule %d ends before packet filter %d header\n", qos_rule.id, i);
-        return qos_rule;
+        LOG_W(NAS, "QoS rule %d ends before packet filter %d header\n", qos_rule->id, i);
+        return total_len;
       }
       uint8_t direction = (*buf & 0x30) >> 4;
       uint8_t pf_id = *buf++ & 0x0F;
       if (buf >= rule_end) {
-        LOG_W(NAS, "QoS rule %d ends before packet filter %d content length\n", qos_rule.id, pf_id);
-        return qos_rule;
+        LOG_W(NAS, "QoS rule %d ends before packet filter %d content length\n", qos_rule->id, pf_id);
+        return total_len;
       }
       uint8_t pf_content_len = *buf++;
       if (pf_content_len > rule_end - buf) {
@@ -54,33 +62,33 @@ qos_rule_t decode_qos_rule(uint8_t *buf)
               "Packet filter %d content length %d exceeds QoS rule %d remaining length %td\n",
               pf_id,
               pf_content_len,
-              qos_rule.id,
+              qos_rule->id,
               rule_end - buf);
-        return qos_rule;
+        return total_len;
       }
-      if (qos_rule.num_packet_filters < MAX_PF_PER_QOS_RULE) {
-        packet_filter_decoded_t *pf = &qos_rule.packet_filters[qos_rule.num_packet_filters];
+      if (qos_rule->num_packet_filters < MAX_PF_PER_QOS_RULE) {
+        packet_filter_decoded_t *pf = &qos_rule->packet_filters[qos_rule->num_packet_filters];
         pf->direction = direction;
         pf->pf_id = pf_id;
         int decoded = decode_packet_filter_contents(buf, pf_content_len, pf);
         if (decoded < 0) {
           LOG_W(NAS, "Failed to decode packet filter contents for PF ID %d\n", pf_id);
         } else {
-          qos_rule.num_packet_filters++;
+          qos_rule->num_packet_filters++;
           LOG_D(NAS, "Decoded packet filter ID %d, direction %d, %d components\n", pf_id, direction, pf->num_components);
         }
       } else {
         LOG_W(NAS, "Packet filter storage full, dropping PF ID %d\n", pf_id);
       }
       buf += pf_content_len;
-    } else if (qos_rule.oc == ROC_MODIFY_QOS_RULE_DELETE_PF) {
+    } else if (qos_rule->oc == ROC_MODIFY_QOS_RULE_DELETE_PF) {
       if (buf >= rule_end) {
-        LOG_W(NAS, "QoS rule %d ends before packet filter %d identifier\n", qos_rule.id, i);
-        return qos_rule;
+        LOG_W(NAS, "QoS rule %d ends before packet filter %d identifier\n", qos_rule->id, i);
+        return total_len;
       }
       uint8_t pf_id = *buf++ & 0x0F;
-      if (qos_rule.num_pf_delete < MAX_PF_PER_QOS_RULE) {
-        qos_rule.pf_delete_ids[qos_rule.num_pf_delete++] = pf_id;
+      if (qos_rule->num_pf_delete < MAX_PF_PER_QOS_RULE) {
+        qos_rule->pf_delete_ids[qos_rule->num_pf_delete++] = pf_id;
         LOG_D(NAS, "QoS rule operation: delete packet filter ID %d\n", pf_id);
       } else {
         LOG_W(NAS, "Packet filter ID to delete storage full, dropping PF ID %d\n", pf_id);
@@ -89,13 +97,13 @@ qos_rule_t decode_qos_rule(uint8_t *buf)
   }
 
   // octet m + 1 and m + 2
-  if (qos_rule.oc != ROC_DELETE_QOS_RULE) {
+  if (qos_rule->oc != ROC_DELETE_QOS_RULE) {
     if (rule_end - buf < 2) {
-      LOG_W(NAS, "QoS rule %d ends before precedence and QFI\n", qos_rule.id);
-      return qos_rule;
+      LOG_W(NAS, "QoS rule %d ends before precedence and QFI\n", qos_rule->id);
+      return total_len;
     }
-    qos_rule.precedence = *buf++;
-    qos_rule.qfi = *buf++ & 0x3F;
+    qos_rule->precedence = *buf++;
+    qos_rule->qfi = *buf++ & 0x3F;
   }
-  return qos_rule;
+  return total_len;
 }

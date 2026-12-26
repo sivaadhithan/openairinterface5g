@@ -84,15 +84,18 @@ typedef struct qos_fd_s {
 /**
  * @brief Decode QoS Rule (9.11.4.13 of 3GPP TS 24.501)
  * @param buf Buffer containing the QoS rule
- * @return Decoded QoS rule structure
+ * @param len Number of octets left in the buffer
+ * @param qos_rule Decoded QoS rule structure
+ * @return Total length of the QoS rule in octets, -1 if it does not fit in the buffer
  */
-qos_rule_t decode_qos_rule(uint8_t *buf);
+int decode_qos_rule(uint8_t *buf, int len, qos_rule_t *qos_rule);
 
 /**
- * @brief Returns the size of the single QoS rule IE
- * @param rule Pointer to QoS rule structure
- * @return Total length of the QoS rule IE in bytes
+ * @brief Check that the 2-octet length and the value of a LV-E IE fit in the buffer
+ * @param buf Buffer, at the length field
+ * @param len Number of octets left in the buffer
+ * @return Length of the value, -1 if it does not fit in the buffer
  */
-uint16_t get_len_qos_rule(qos_rule_t *rule);
+int get_len_lv_e(const uint8_t *buf, int len);
 
 #endif /* FGSM_LIB_H */
