@@ -130,6 +130,10 @@ vnf_p7_rx_message_t* vnf_p7_rx_reassembly_queue_add_segment(vnf_p7_t* vnf_p7, vn
 	if(msg != 0)
 	{
 
+		// a duplicated datagram must not count twice
+		if (segment_number >= sizeofArray(msg->segments) || msg->segments[segment_number].buffer != NULL)
+			return msg;
+
 		msg->segments[segment_number].buffer = (uint8_t*)vnf_p7_malloc(vnf_p7, data_len);
 		memcpy(msg->segments[segment_number].buffer, data, data_len);
 		msg->segments[segment_number].length = data_len;

@@ -498,6 +498,8 @@ int nr_param_resp_cb(nfapi_nr_vnf_config_t *config, int p5_idx, nfapi_nr_param_r
   // at 1), and config[] has NFAPI_CC_MAX == 1 entries. Switch to the message's phy_id
   // once the native path is converted to 0-based indexing.
   nr_cell_sched_t *cell = nr_mac_get_cell_by_phy_id(RC.nrmac[0], resp->header.phy_id);
+  if (!cell)
+    return -1;
   nfapi_nr_config_request_scf_t *req = &cell->config; // check
 #ifndef ENABLE_AERIAL
   struct sockaddr_in pnf_p7_sockaddr;

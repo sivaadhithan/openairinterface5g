@@ -619,8 +619,14 @@ void vnf_nr_reassemble_p7_message(void *pRecvMsg, int recvMsgLen, vnf_p7_t *vnf_
       if (rx_msg->num_segments_received == rx_msg->num_segments_expected) {
         // send the buffer on
         uint16_t i = 0;
-        uint16_t length = 0;
+        uint32_t length = 0;
         for (i = 0; i < rx_msg->num_segments_expected; ++i) {
+          if (rx_msg->segments[i].buffer == NULL) {
+            // a segment beyond the last one was received: the message is inconsistent
+            NFAPI_TRACE(NFAPI_TRACE_ERROR, "P7 segment %d missing, dropping the message\n", i);
+            vnf_p7_rx_reassembly_queue_remove_msg(vnf_p7, &(phy->reassembly_queue), rx_msg);
+            return;
+          }
           length += rx_msg->segments[i].length - (i > 0 ? NFAPI_NR_P7_HEADER_LENGTH : 0);
         }
 
@@ -641,7 +647,7 @@ void vnf_nr_reassemble_p7_message(void *pRecvMsg, int recvMsgLen, vnf_p7_t *vnf_
           phy->reassembly_buffer_size = length;
         }
 
-        uint16_t offset = 0;
+        uint32_t offset = 0;
         for (i = 0; i < rx_msg->num_segments_expected; ++i) {
           if (i == 0) {
             memcpy(phy->reassembly_buffer, rx_msg->segments[i].buffer, rx_msg->segments[i].length);
@@ -693,19 +699,16 @@ int vnf_nr_p7_read_dispatch_message(vnf_p7_t *vnf_p7)
         return -1;
       }
 
-      // resize the buffer if we have a large segment
-      if (header.message_length > vnf_p7->rx_message_buffer_size) {
-        uint32_t newsize = vnf_p7->rx_message_buffer_size ? vnf_p7->rx_message_buffer_size * 2 : 65536;
-        NFAPI_TRACE(NFAPI_TRACE_NOTE, "reallocing rx buffer %d (msg %d)\n", newsize, header.message_length);
-        vnf_p7->rx_message_buffer = realloc(vnf_p7->rx_message_buffer, newsize);
-        DevAssert(vnf_p7->rx_message_buffer);
-        vnf_p7->rx_message_buffer_size = newsize;
+      // the length in the header is what the peer says: no UDP datagram is larger than this buffer
+      if (vnf_p7->rx_message_buffer == NULL) {
+        vnf_p7->rx_message_buffer_size = 65536;
+        vnf_p7->rx_message_buffer = malloc_or_fail(vnf_p7->rx_message_buffer_size);
       }
 
       // read the segment
       recvfrom_result = recvfrom(vnf_p7->socket,
                                  vnf_p7->rx_message_buffer,
-                                 header.message_length,
+                                 vnf_p7->rx_message_buffer_size,
                                  MSG_WAITALL | MSG_TRUNC,
                                  (struct sockaddr *)&remote_addr,
                                  &remote_addr_size);

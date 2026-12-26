@@ -576,6 +576,12 @@ static void pnf_nr_reassemble_nfapi_p7_message(void *pRecvMsg, int recvMsgLen, p
       uint16_t i = 0;
       uint32_t length = 0;
       for (i = 0; i < rx_msg->num_segments_expected; ++i) {
+        if (rx_msg->segments[i].buffer == NULL) {
+          // a segment beyond the last one was received: the message is inconsistent
+          NFAPI_TRACE(NFAPI_TRACE_ERROR, "P7 segment %d missing, dropping the message\n", i);
+          pnf_p7_rx_reassembly_queue_remove_msg(pnf_p7, &(pnf_p7->reassembly_queue), rx_msg);
+          return;
+        }
         length += rx_msg->segments[i].length - (i > 0 ? NFAPI_NR_P7_HEADER_LENGTH : 0);
       }
 
@@ -645,19 +651,16 @@ static void pnf_nr_nfapi_p7_read_dispatch_message(pnf_p7_t *pnf_p7, uint32_t now
       nfapi_nr_p7_message_header_t header;
       pnf_p7->_public.hdr_unpack_func(header_buffer, NFAPI_NR_P7_HEADER_LENGTH, &header, 34, 0);
 
-      // resize the buffer if we have a large segment
-      if (header.message_length > pnf_p7->rx_message_buffer_size) {
-        uint32_t newsize = pnf_p7->rx_message_buffer_size ? pnf_p7->rx_message_buffer_size * 2 : 65536;
-        NFAPI_TRACE(NFAPI_TRACE_NOTE, "reallocing rx buffer %d (msg %d)\n", newsize, header.message_length);
-        pnf_p7->rx_message_buffer = realloc(pnf_p7->rx_message_buffer, newsize);
-        DevAssert(pnf_p7->rx_message_buffer);
-        pnf_p7->rx_message_buffer_size = newsize;
+      // the length in the header is what the peer says: no UDP datagram is larger than this buffer
+      if (pnf_p7->rx_message_buffer == NULL) {
+        pnf_p7->rx_message_buffer_size = 65536;
+        pnf_p7->rx_message_buffer = malloc_or_fail(pnf_p7->rx_message_buffer_size);
       }
 
       // read the segment
       recvfrom_result = recvfrom(pnf_p7->p7_sock,
                                  pnf_p7->rx_message_buffer,
-                                 header.message_length,
+                                 pnf_p7->rx_message_buffer_size,
                                  MSG_DONTWAIT,
                                  (struct sockaddr *)&remote_addr,
                                  &remote_addr_size);

@@ -29,6 +29,10 @@ nr_cell_sched_t *nr_mac_get_cell_by_idx(gNB_MAC_INST *mac, uint16_t idx)
 
 nr_cell_sched_t *nr_mac_get_cell_by_phy_id(gNB_MAC_INST *mac, uint16_t phy_id)
 {
+  if (phy_id >= seq_arr_size(&mac->cells)) {
+    LOG_E(NR_MAC, "unknown phy_id %d (%zu cells configured)\n", phy_id, seq_arr_size(&mac->cells));
+    return NULL;
+  }
   return nr_mac_get_cell_by_idx(mac, phy_id);
 }
 

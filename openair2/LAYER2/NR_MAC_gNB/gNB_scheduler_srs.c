@@ -212,7 +212,11 @@ void nr_srs_ri_computation(const nfapi_nr_srs_normalized_channel_iq_matrix_t *nr
 
   if ((row == 2 && col == 2) || (row == 4 && col == 2)) {
     int array_lim = num_prgs >> 2;
-    AssertFatal(array_lim > 0 , "Needed to avoid UB\n");
+    if (array_lim == 0) { // needed to avoid UB
+      LOG_W(NR_MAC, "SRS channel of %d PRGs: too few for a rank estimation\n", num_prgs);
+      *ul_ri = 0;
+      return;
+    }
     int antenna_rank[array_lim];
     int count = 0;
 
@@ -273,6 +277,10 @@ void nr_srs_ri_computation(const nfapi_nr_srs_normalized_channel_iq_matrix_t *nr
   } else if (row == 2 && col == 4) {
 
     int array_lim = num_prgs >> 1;
+    if (array_lim == 0) {
+      *ul_ri = 0;
+      return;
+    }
     int antenna_rank[array_lim];
     int count = 0;
 

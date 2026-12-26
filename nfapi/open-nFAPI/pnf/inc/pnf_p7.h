@@ -16,6 +16,9 @@
 #include "nfapi_pnf_interface.h"
 
 
+/* fits slot_buffer below for any numerology and divides the number of slots in 1024 frames; the timing window is shorter */
+#define NR_SLOT_BUFFER_MODULO(mu) ((mu) == 0 ? 10 : 20)
+
 typedef struct {
 	uint16_t dl_conf_ontime;
 	uint16_t dl_conf_late;
@@ -86,7 +89,7 @@ typedef struct pnf_p7_s {
 	pthread_mutex_t pack_mutex; // should we allow the client to specifiy
 
 	nfapi_pnf_p7_subframe_buffer_t subframe_buffer[30/*NFAPI_MAX_TIMING_WINDOW_SIZE*/];
-    nfapi_pnf_p7_slot_buffer_t slot_buffer[30/*NFAPI_MAX_TIMING_WINDOW_SIZE*/];
+    nfapi_pnf_p7_slot_buffer_t slot_buffer[30/*NFAPI_MAX_TIMING_WINDOW_SIZE*/]; // index: slot number modulo NR_SLOT_BUFFER_MODULO()
 	uint32_t sequence_number;
 	uint16_t max_num_segments;
 

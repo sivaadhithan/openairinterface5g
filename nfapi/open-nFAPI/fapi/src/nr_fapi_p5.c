@@ -1283,7 +1283,10 @@ static uint8_t unpack_pm_table_tlv_value(void *tlv, uint8_t **ppReadPackedMsg, u
           && pull16(ppReadPackedMsg, &pm_pdu->num_ant_ports, end))) {
       return 0;
     }
-    AssertFatal(pm_pdu->numLayers <= 4 && pm_pdu->num_ant_ports <= 4, "Precoding matrix size limited to 4X4 for the time being\n");
+    if (pm_pdu->numLayers > 4 || pm_pdu->num_ant_ports > 4) {
+      NFAPI_TRACE(NFAPI_TRACE_ERROR, "Precoding matrix size limited to 4X4 for the time being\n");
+      return 0;
+    }
     for (int k = 0; k < pm_pdu->numLayers; k++) {
       for (int j = 0; j < pm_pdu->num_ant_ports; j++) {
         nfapi_nr_pm_weights_t *pm_weight = &pm_pdu->weights[k][j];
@@ -1322,6 +1325,30 @@ static uint8_t unpack_nr_tdd_table_aerial(void *tlv, uint8_t **ppReadPackedMsg, 
   return 1;
 }
 #endif
+/** @brief Check that the TLV of a list has a place in this list. The index is the number of TLVs of this list so far. */
+static bool config_list_index_ok(const nfapi_nr_config_request_scf_t *req, uint16_t tag, int prach, int unused_root, int ssb_mask, int beam)
+{
+  const nfapi_nr_prach_config_t *pc = &req->prach_config;
+  switch (tag) {
+    case NFAPI_NR_CONFIG_PRACH_ROOT_SEQUENCE_INDEX_TAG:
+    case NFAPI_NR_CONFIG_K1_TAG:
+    case NFAPI_NR_CONFIG_PRACH_ZERO_CORR_CONF_TAG:
+    case NFAPI_NR_CONFIG_NUM_ROOT_SEQUENCES_TAG:
+    case NFAPI_NR_CONFIG_NUM_UNUSED_ROOT_SEQUENCES_TAG:
+      return pc->num_prach_fd_occasions_list && prach < pc->num_prach_fd_occasions.value;
+    case NFAPI_NR_CONFIG_UNUSED_ROOT_SEQUENCES_TAG:
+      return pc->num_prach_fd_occasions_list && prach < pc->num_prach_fd_occasions.value
+             && pc->num_prach_fd_occasions_list[prach].unused_root_sequences_list
+             && unused_root < pc->num_prach_fd_occasions_list[prach].num_unused_root_sequences.value;
+    case NFAPI_NR_CONFIG_SSB_MASK_TAG:
+      return ssb_mask < sizeofArray(req->ssb_table.ssb_mask_list);
+    case NFAPI_NR_CONFIG_BEAM_ID_TAG:
+      return beam < sizeofArray(req->ssb_table.ssb_beam_id_list);
+    default:
+      return true;
+  }
+}
+
 uint8_t unpack_nr_config_request(uint8_t **ppReadPackedMsg, uint8_t *end, void *msg, nfapi_p4_p5_codec_config_t *config)
 {
   // Helper vars for indexed TLVs
@@ -1433,6 +1460,10 @@ uint8_t unpack_nr_config_request(uint8_t **ppReadPackedMsg, uint8_t *end, void *
           tl->length = generic_tl.length;
         }
         int result = 0;
+        if (!config_list_index_ok(pNfapiMsg, generic_tl.tag, prach_root_seq_idx, unused_root_seq_idx, ssb_mask_idx, config_beam_idx)) {
+          NFAPI_TRACE(NFAPI_TRACE_ERROR, "TLV 0x%x repeated too often, or before the size of its list\n", generic_tl.tag);
+          return 0;
+        }
         switch (generic_tl.tag) {
           case NFAPI_NR_CONFIG_BEAMFORMING_TABLE_TAG:
             unpack_fns[idx].tlv = &generic_tl;
@@ -1459,6 +1490,10 @@ uint8_t unpack_nr_config_request(uint8_t **ppReadPackedMsg, uint8_t *end, void *
             pNfapiMsg->ssb_config.scs_common.tl.tag = generic_tl.tag;
             pNfapiMsg->ssb_config.scs_common.tl.length = generic_tl.length;
             result = (*unpack_fns[idx].unpack_func)(&pNfapiMsg->ssb_config.scs_common, ppReadPackedMsg, end);
+            if (pNfapiMsg->ssb_config.scs_common.value > 4) {
+              NFAPI_TRACE(NFAPI_TRACE_ERROR, "Invalid SCS %d\n", pNfapiMsg->ssb_config.scs_common.value);
+              return 0;
+            }
 
             // Assuming always CP_Normal, because Cyclic prefix is not included in CONFIG.request 10.02, but is present in 10.04
             uint8_t cyclicprefix = 1;
@@ -1599,6 +1634,11 @@ uint8_t unpack_nr_config_request(uint8_t **ppReadPackedMsg, uint8_t *end, void *
             break;
 #ifndef ENABLE_AERIAL
           case NFAPI_NR_CONFIG_SLOT_CONFIG_TAG:
+            if (!pNfapiMsg->tdd_table.max_tdd_periodicity_list
+                || tdd_periodicity_idx >= NFAPI_SLOTNUM(pNfapiMsg->ssb_config.scs_common.value)) {
+              NFAPI_TRACE(NFAPI_TRACE_ERROR, "Slot configuration before the SCS, or too many slots\n");
+              return 0;
+            }
             unpack_fns[idx].tlv = &(pNfapiMsg->tdd_table.max_tdd_periodicity_list[tdd_periodicity_idx]
                                         .max_num_of_symbol_per_slot_list[symbol_per_slot_idx]
                                         .slot_config);

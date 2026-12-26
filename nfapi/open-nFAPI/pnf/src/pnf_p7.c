@@ -278,6 +278,10 @@ pnf_p7_rx_message_t* pnf_p7_rx_reassembly_queue_add_segment(pnf_p7_t* pnf_p7, pn
 	if(msg != 0)
 	{
 	
+		// a duplicated datagram must not count twice
+		if (segment_number >= sizeofArray(msg->segments) || msg->segments[segment_number].buffer != NULL)
+			return msg;
+
 		msg->segments[segment_number].buffer = (uint8_t*)pnf_p7_malloc(pnf_p7, data_len);
 		memcpy(msg->segments[segment_number].buffer, data, data_len);
 		msg->segments[segment_number].length = data_len;
@@ -688,7 +692,7 @@ int nr_pnf_p7_get_msgs(pnf_p7_t* pnf_p7,
   pnf_p7->slot = slot;
 
   uint32_t tx_slot_dec = NFAPI_SFNSLOT2DEC(pnf_p7->mu, sfn, slot);
-  uint8_t buffer_index_tx = tx_slot_dec % NFAPI_SLOTNUM(pnf_p7->mu);
+  uint8_t buffer_index_tx = tx_slot_dec % NR_SLOT_BUFFER_MODULO(pnf_p7->mu);
 
   // If the subframe_buffer has been configured
   if (pnf_p7->_public.slot_buffer_size != 0) // for now value is same as sf_buffer_size
@@ -1113,6 +1117,10 @@ bool check_nr_nfapi_p7_slot_type(const uint16_t sfn, const uint16_t slot, const 
   DevAssert(RC.gNB != NULL && RC.gNB[0] != NULL);
   PHY_VARS_gNB *gNB = RC.gNB[0];
   nfapi_nr_config_request_scf_t *cfg = &gNB->gNB_config;
+  if (sfn >= 1024 || slot >= NFAPI_SLOTNUM(cfg->ssb_config.scs_common.value)) {
+    NFAPI_TRACE(NFAPI_TRACE_ERROR, "%4d.%2d is not a slot, ignoring %s\n", sfn, slot, name);
+    return false;
+  }
   const nr_slot_type_t slot_type = nr_slot_select(cfg, sfn, slot);
   if (!(slot_type & (type | NR_MIXED_SLOT))) {
     NFAPI_TRACE(NFAPI_TRACE_ERROR, "%4d.%2d Slot type is not appropriate for %s\n", sfn, slot, name);
@@ -1187,7 +1195,7 @@ void pnf_handle_dl_tti_request(void* pRecvMsg, int recvMsgLen, pnf_p7_t* pnf_p7)
     if (check_nr_nfapi_p7_slot_type(frame, slot, "DL_TTI.request", NR_DOWNLINK_SLOT)
         && is_nr_p7_request_in_window(frame, slot, "dl_tti_request", pnf_p7)) {
       uint32_t sfn_slot_dec = NFAPI_SFNSLOT2DEC(pnf_p7->mu, frame, slot);
-      uint8_t buffer_index = sfn_slot_dec % NFAPI_SLOTNUM(pnf_p7->mu);
+      uint8_t buffer_index = sfn_slot_dec % NR_SLOT_BUFFER_MODULO(pnf_p7->mu);
       pnf_p7->slot_buffer[buffer_index].sfn = frame;
       pnf_p7->slot_buffer[buffer_index].slot = slot;
       nfapi_nr_dl_tti_request_t *req = &pnf_p7->slot_buffer[buffer_index].dl_tti_req;
@@ -1201,8 +1209,11 @@ void pnf_handle_dl_tti_request(void* pRecvMsg, int recvMsgLen, pnf_p7_t* pnf_p7)
                   slot,
                   buffer_index);
       const bool result = pnf_p7->_public.unpack_func(pRecvMsg, recvMsgLen, req, sizeof(*req), &(pnf_p7->_public.codec_config));
-      if (!result)
+      if (!result) {
+        // partly unpacked: must not be taken for the request of this slot
+        req->SFN = req->Slot = -1;
         NFAPI_TRACE(NFAPI_TRACE_INFO, "failed to unpack request\n");
+      }
     } else {
       if (pnf_p7->_public.timing_info_mode_aperiodic)
         pnf_p7->timing_info_aperiodic_send = 1;
@@ -1320,7 +1331,7 @@ void pnf_handle_ul_tti_request(void* pRecvMsg, int recvMsgLen, pnf_p7_t* pnf_p7)
     if (check_nr_nfapi_p7_slot_type(frame, slot, "UL_TTI.request", NR_UPLINK_SLOT)
         && is_nr_p7_request_in_window(frame, slot, "ul_tti_request", pnf_p7)) {
       uint32_t sfn_slot_dec = NFAPI_SFNSLOT2DEC(pnf_p7->mu, frame, slot);
-      uint8_t buffer_index = sfn_slot_dec % NFAPI_SLOTNUM(pnf_p7->mu);
+      uint8_t buffer_index = sfn_slot_dec % NR_SLOT_BUFFER_MODULO(pnf_p7->mu);
       pnf_p7->slot_buffer[buffer_index].sfn = frame;
       pnf_p7->slot_buffer[buffer_index].slot = slot;
       nfapi_nr_ul_tti_request_t* req = &pnf_p7->slot_buffer[buffer_index].ul_tti_req;
@@ -1334,8 +1345,11 @@ void pnf_handle_ul_tti_request(void* pRecvMsg, int recvMsgLen, pnf_p7_t* pnf_p7)
                   slot,
                   buffer_index);
       const bool result = pnf_p7->_public.unpack_func(pRecvMsg, recvMsgLen, req, sizeof(*req), &(pnf_p7->_public.codec_config));
-      if (!result)
+      if (!result) {
+        // partly unpacked: must not be taken for the request of this slot
+        req->SFN = req->Slot = -1;
         NFAPI_TRACE(NFAPI_TRACE_ERROR, "failed to unpack UL_TTI.request\n");
+      }
     } else {
       NFAPI_TRACE(NFAPI_TRACE_NOTE,
                   "[%d.%d] NOT storing ul_tti_req OUTSIDE OF TRANSMIT BUFFER WINDOW SFN/SLOT %d.%d\n",
@@ -1439,7 +1453,7 @@ void pnf_handle_ul_dci_request(void* pRecvMsg, int recvMsgLen, pnf_p7_t* pnf_p7)
     if (check_nr_nfapi_p7_slot_type(frame, slot, "UL_DCI.request", NR_DOWNLINK_SLOT)
         && is_nr_p7_request_in_window(frame, slot, "ul_dci_request", pnf_p7)) {
       uint32_t sfn_slot_dec = NFAPI_SFNSLOT2DEC(pnf_p7->mu, frame, slot);
-      uint8_t buffer_index = sfn_slot_dec % NFAPI_SLOTNUM(pnf_p7->mu);
+      uint8_t buffer_index = sfn_slot_dec % NR_SLOT_BUFFER_MODULO(pnf_p7->mu);
       pnf_p7->slot_buffer[buffer_index].sfn = frame;
       pnf_p7->slot_buffer[buffer_index].slot = slot;
       nfapi_nr_ul_dci_request_t *req = &pnf_p7->slot_buffer[buffer_index].ul_dci_req;
@@ -1453,8 +1467,11 @@ void pnf_handle_ul_dci_request(void* pRecvMsg, int recvMsgLen, pnf_p7_t* pnf_p7)
                   slot,
                   buffer_index);
       const bool result = pnf_p7->_public.unpack_func(pRecvMsg, recvMsgLen, req, sizeof(*req), &(pnf_p7->_public.codec_config));
-      if (!result)
+      if (!result) {
+        // partly unpacked: must not be taken for the request of this slot
+        req->SFN = req->Slot = -1;
         NFAPI_TRACE(NFAPI_TRACE_INFO, "failed to unpack request\n");
+      }
     } else {
       if (pnf_p7->_public.timing_info_mode_aperiodic) {
         pnf_p7->timing_info_aperiodic_send = 1;
@@ -1552,7 +1569,7 @@ void pnf_handle_tx_data_request(void* pRecvMsg, int recvMsgLen, pnf_p7_t* pnf_p7
     if (check_nr_nfapi_p7_slot_type(frame, slot, "TX_DATA.REQUEST", NR_DOWNLINK_SLOT)
         && is_nr_p7_request_in_window(frame, slot, "tx_request", pnf_p7)) {
       uint32_t sfn_slot_dec = NFAPI_SFNSLOT2DEC(pnf_p7->mu, frame, slot);
-      uint8_t buffer_index = sfn_slot_dec % NFAPI_SLOTNUM(pnf_p7->mu); // TODO where is buffer length?
+      uint8_t buffer_index = sfn_slot_dec % NR_SLOT_BUFFER_MODULO(pnf_p7->mu);
       pnf_p7->slot_buffer[buffer_index].sfn = frame;
       pnf_p7->slot_buffer[buffer_index].slot = slot;
       nfapi_nr_tx_data_request_t *req = &pnf_p7->slot_buffer[buffer_index].tx_data_req;
@@ -1566,6 +1583,8 @@ void pnf_handle_tx_data_request(void* pRecvMsg, int recvMsgLen, pnf_p7_t* pnf_p7
                   slot,
                   buffer_index);
       const bool result = pnf_p7->_public.unpack_func(pRecvMsg, recvMsgLen, req, sizeof(*req), &(pnf_p7->_public.codec_config));
+      if (!result) // partly unpacked: must not be taken for the request of this slot
+        req->SFN = req->Slot = -1;
       if (result) {
         for (int i = 0; i < req->Number_of_PDUs; ++i)
           pnf_p7->nr_stats.dl.bytes += req->pdu_list[i].PDU_length;

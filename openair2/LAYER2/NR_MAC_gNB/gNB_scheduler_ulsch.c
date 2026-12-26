@@ -1685,10 +1685,10 @@ void handle_nr_srs_measurements(gNB_MAC_INST *nrmac,
   switch (srs_ind->srs_usage) {
     case NR_SRS_ResourceSet__usage_beamManagement: {
       nfapi_nr_srs_beamforming_report_t nr_srs_bf_report;
-      unpack_nr_srs_beamforming_report(report_tlv->value,
-                                       report_tlv->length,
-                                       &nr_srs_bf_report,
-                                       sizeof(nfapi_nr_srs_beamforming_report_t));
+      if (unpack_nr_srs_beamforming_report(report_tlv->value, report_tlv->length, &nr_srs_bf_report, sizeof(nr_srs_bf_report)) < 0) {
+        LOG_W(NR_MAC, "Invalid SRS beamforming report for RNTI %04x\n", srs_ind->rnti);
+        return;
+      }
 
       if (nr_srs_bf_report.wide_band_snr == 0xFF) {
         LOG_W(NR_MAC, "Invalid wide_band_snr for RNTI %04x\n", srs_ind->rnti);
@@ -1733,10 +1733,14 @@ void handle_nr_srs_measurements(gNB_MAC_INST *nrmac,
 
     case NR_SRS_ResourceSet__usage_codebook: {
       nfapi_nr_srs_normalized_channel_iq_matrix_t nr_srs_channel_iq_matrix;
-      unpack_nr_srs_normalized_channel_iq_matrix(report_tlv->value,
-                                                 report_tlv->length,
-                                                 &nr_srs_channel_iq_matrix,
-                                                 sizeof(nfapi_nr_srs_normalized_channel_iq_matrix_t));
+      if (unpack_nr_srs_normalized_channel_iq_matrix(report_tlv->value,
+                                                     report_tlv->length,
+                                                     &nr_srs_channel_iq_matrix,
+                                                     sizeof(nr_srs_channel_iq_matrix))
+          <= 0) {
+        LOG_W(NR_MAC, "Invalid SRS channel matrix for RNTI %04x\n", srs_ind->rnti);
+        return;
+      }
 
 #ifdef SRS_IND_DEBUG
       LOG_I(NR_MAC, "nr_srs_channel_iq_matrix.normalized_iq_representation = %i\n", nr_srs_channel_iq_matrix.normalized_iq_representation);
@@ -1818,7 +1822,8 @@ void handle_nr_srs_measurements(gNB_MAC_INST *nrmac,
       break;
 
     default:
-      AssertFatal(1 == 0, "Invalid SRS usage\n");
+      LOG_E(NR_MAC, "Invalid SRS usage %d for RNTI %04x\n", srs_ind->srs_usage, srs_ind->rnti);
+      break;
   }
 }
 

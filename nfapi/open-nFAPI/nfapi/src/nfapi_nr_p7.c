@@ -416,6 +416,12 @@ int unpack_nr_srs_normalized_channel_iq_matrix(void *pMessageBuf,
     return -1;
   }
 
+  const nfapi_nr_srs_normalized_channel_iq_matrix_t *m = nr_srs_normalized_channel_iq_matrix;
+  if (m->num_prgs < 1 || m->num_prgs > NFAPI_NR_SRS_MAX_PRGS || m->num_ue_srs_ports < 1
+      || m->num_ue_srs_ports > NFAPI_NR_SRS_MAX_UE_SRS_PORTS || m->num_gnb_antenna_elements < 1
+      || m->num_gnb_antenna_elements > NFAPI_NR_SRS_MAX_GNB_ANTENNA_ELEMENTS)
+    return -1;
+
   uint32_t channel_matrix_size = (uint32_t)nr_srs_normalized_channel_iq_matrix->num_prgs
                                  * nr_srs_normalized_channel_iq_matrix->num_ue_srs_ports
                                  * nr_srs_normalized_channel_iq_matrix->num_gnb_antenna_elements;
@@ -441,7 +447,7 @@ int unpack_nr_srs_normalized_channel_iq_matrix(void *pMessageBuf,
 
 static uint8_t unpack_nr_srs_reported_symbol(nfapi_nr_srs_reported_symbol_t *prgs, uint8_t **ppReadPackedMsg, uint8_t *end) {
 
-  if(!pull16(ppReadPackedMsg, &prgs->num_prgs, end)) {
+  if (!pull16(ppReadPackedMsg, &prgs->num_prgs, end) || prgs->num_prgs > sizeofArray(prgs->prg_list)) {
     return 0;
   }
 
@@ -465,7 +471,8 @@ int unpack_nr_srs_beamforming_report(void *pMessageBuf, uint32_t messageBufLen, 
   if (!(pull16(&pReadPackedMessage, &nr_srs_beamforming_report->prg_size, end)
         && pull8(&pReadPackedMessage, &nr_srs_beamforming_report->num_symbols, end)
         && pull8(&pReadPackedMessage, &nr_srs_beamforming_report->wide_band_snr, end)
-        && pull8(&pReadPackedMessage, &nr_srs_beamforming_report->num_reported_symbols, end))) {
+        && pull8(&pReadPackedMessage, &nr_srs_beamforming_report->num_reported_symbols, end)
+        && nr_srs_beamforming_report->num_reported_symbols <= sizeofArray(nr_srs_beamforming_report->reported_symbol_list))) {
     return -1;
   }
 

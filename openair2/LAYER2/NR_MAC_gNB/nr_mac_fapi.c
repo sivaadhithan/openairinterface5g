@@ -14,6 +14,10 @@ int nr_mac_handle_slot_indication(const nfapi_nr_slot_indication_scf_t *ind, NR_
   gNB_MAC_INST *nrmac = RC.nrmac[0];
   NR_SCHED_LOCK(&nrmac->sched_lock);
   nr_cell_sched_t* cell = nr_mac_get_cell_by_phy_id(nrmac, ind->header.phy_id);
+  if (!cell) {
+    NR_SCHED_UNLOCK(&nrmac->sched_lock);
+    return -1;
+  }
   start_meas(&cell->gNB_scheduler);
   gNB_dlsch_ulsch_scheduler(nrmac, cell, ind->sfn, ind->slot, rsp);
   stop_meas(&cell->gNB_scheduler);
@@ -29,6 +33,10 @@ int nr_mac_handle_rach_indication(const nfapi_nr_rach_indication_t *rach_ind)
   gNB_MAC_INST *nrmac = RC.nrmac[0];
   NR_SCHED_LOCK(&nrmac->sched_lock);
   nr_cell_sched_t* cell = nr_mac_get_cell_by_phy_id(nrmac, rach_ind->header.phy_id);
+  if (!cell) {
+    NR_SCHED_UNLOCK(&nrmac->sched_lock);
+    return -1;
+  }
   const NR_BWP_UplinkCommon_t *ul_bwp = cell->common_channels.ServingCellConfigCommon->uplinkConfigCommon->initialUplinkBWP;
   const bool two_step = ul_bwp && ul_bwp->ext1 && ul_bwp->ext1->msgA_ConfigCommon_r16 && ul_bwp->ext1->msgA_ConfigCommon_r16->choice.setup;
   for (const nfapi_nr_prach_indication_pdu_t *rach = rach_ind->pdu_list; rach < rach_ind->pdu_list + rach_ind->number_of_pdus; ++rach) {
@@ -58,6 +66,10 @@ int nr_mac_handle_uci_indication(const nfapi_nr_uci_indication_t *uci_ind)
   gNB_MAC_INST *nrmac = RC.nrmac[0];
   NR_SCHED_LOCK(&nrmac->sched_lock);
   nr_cell_sched_t *cell = nr_mac_get_cell_by_phy_id(nrmac, uci_ind->header.phy_id);
+  if (!cell) {
+    NR_SCHED_UNLOCK(&nrmac->sched_lock);
+    return -1;
+  }
   for (const nfapi_nr_uci_t *uci = uci_ind->uci_list; uci < uci_ind->uci_list + uci_ind->num_ucis; ++uci) {
     switch (uci->pdu_type) {
       case NFAPI_NR_UCI_PUSCH_PDU_TYPE: {
@@ -89,6 +101,10 @@ int nr_mac_handle_crc_indication(const nfapi_nr_crc_indication_t *crc_ind)
   gNB_MAC_INST *nrmac = RC.nrmac[0];
   NR_SCHED_LOCK(&nrmac->sched_lock);
   nr_cell_sched_t *cell = nr_mac_get_cell_by_phy_id(nrmac, crc_ind->header.phy_id);
+  if (!cell) {
+    NR_SCHED_UNLOCK(&nrmac->sched_lock);
+    return -1;
+  }
   for (const nfapi_nr_crc_t *crc = crc_ind->crc_list; crc < crc_ind->crc_list + crc_ind->number_crcs; ++crc) {
     nr_rx_sdu_crc(nrmac, cell, crc_ind->sfn, crc_ind->slot, crc);
   }
@@ -108,10 +124,17 @@ int nr_mac_handle_rx_data_indication(const nfapi_nr_rx_data_indication_t *rx_ind
     int num_data;
     rnti_t rnti;
   } rlc_ind[64];
-  DevAssert(rx_ind->number_of_pdus < 64);
+  if (rx_ind->number_of_pdus > sizeofArray(rlc_ind)) {
+    LOG_E(NR_MAC, "RX_DATA.indication with %d PDUs, dropped\n", rx_ind->number_of_pdus);
+    return -1;
+  }
   gNB_MAC_INST *nrmac = RC.nrmac[0];
   NR_SCHED_LOCK(&nrmac->sched_lock);
   nr_cell_sched_t *cell = nr_mac_get_cell_by_phy_id(nrmac, rx_ind->header.phy_id);
+  if (!cell) {
+    NR_SCHED_UNLOCK(&nrmac->sched_lock);
+    return -1;
+  }
   start_meas(&cell->rx_ulsch_sdu);
   for (int i = 0; i < rx_ind->number_of_pdus; ++i) {
     const nfapi_nr_rx_data_pdu_t *rx = &rx_ind->pdu_list[i];
@@ -140,6 +163,10 @@ int nr_mac_handle_srs_indication(const nfapi_nr_srs_indication_t *srs_ind)
   gNB_MAC_INST *nrmac = RC.nrmac[0];
   NR_SCHED_LOCK(&nrmac->sched_lock);
   nr_cell_sched_t *cell = nr_mac_get_cell_by_phy_id(nrmac, srs_ind->header.phy_id);
+  if (!cell) {
+    NR_SCHED_UNLOCK(&nrmac->sched_lock);
+    return -1;
+  }
   for (const nfapi_nr_srs_indication_pdu_t *srs = srs_ind->pdu_list; srs < srs_ind->pdu_list + srs_ind->number_of_pdus; ++srs) {
     handle_nr_srs_measurements(nrmac, cell, srs_ind->sfn, srs_ind->slot, srs);
   }

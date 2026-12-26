@@ -962,7 +962,8 @@ static uint8_t unpack_dl_tti_request_body_value(uint8_t **ppReadPackedMsg, uint8
 
     default: {
       NFAPI_TRACE(NFAPI_TRACE_ERROR, "FIXME : Invalid DL_TTI pdu type %d \n", value->PDUType);
-    } break;
+      return 0;
+    }
   }
 
   return 1;
@@ -1430,8 +1431,13 @@ static uint8_t unpack_ul_tti_request_pusch_pdu(nfapi_nr_pusch_pdu_t *pusch_pdu, 
           && pull16(ppReadPackedMsg, &pusch_pdu->pusch_data.num_cb, end))) {
       return 0;
     }
-    const uint8_t cb_len = (pusch_pdu->pusch_data.num_cb + 7) / 8;
-    if (!pullarray8(ppReadPackedMsg, pusch_pdu->pusch_data.cb_present_and_position, cb_len, cb_len, end)) {
+    const uint32_t cb_len = (pusch_pdu->pusch_data.num_cb + 7) / 8;
+    NR_FAPI_CHECK_COUNT(cb_len, pusch_pdu->pusch_data.cb_present_and_position);
+    if (!pullarray8(ppReadPackedMsg,
+                    pusch_pdu->pusch_data.cb_present_and_position,
+                    sizeofArray(pusch_pdu->pusch_data.cb_present_and_position),
+                    cb_len,
+                    end)) {
       return 0;
     }
   }
@@ -1598,6 +1604,10 @@ static uint8_t unpack_ul_tti_request_srs_pdu(nfapi_nr_srs_pdu_t *srs_pdu, uint8_
     return 0;
   }
 
+  if (srs_pdu->num_symbols > 2) { // 1, 2 or 4 symbols
+    NFAPI_TRACE(NFAPI_TRACE_ERROR, "Invalid number of SRS symbols %d\n", srs_pdu->num_symbols);
+    return 0;
+  }
   if (!(unpack_ul_tti_request_srs_parameters_v4(&srs_pdu->srs_parameters_v4, 1 << srs_pdu->num_symbols, ppReadPackedMsg, end))) {
     return 0;
   }
@@ -1636,7 +1646,8 @@ static uint8_t unpack_ul_tti_pdu_list_value(uint8_t **ppReadPackedMsg, uint8_t *
 
     default: {
       NFAPI_TRACE(NFAPI_TRACE_ERROR, "FIXME : Invalid UL_TTI pdu type %d \n", pNfapiMsg->pdu_type);
-    } break;
+      return 0;
+    }
   }
 
   return 1;
