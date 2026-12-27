@@ -116,6 +116,17 @@ void L1_nr_prach_procedures(PHY_VARS_gNB *gNB, prach_item_t *prach_id, nfapi_nr_
       }
       if (ind->num_preamble > 0)
         rach_ind->number_of_pdus++;
+    } else if (prach_noise_ready && prach_above_threshold && prach_ind_has_space) {
+      // energy but no distinct preamble, e.g. the collision of many UEs: reported without preamble, the MAC answers with a
+      // Backoff Indicator
+      rach_ind->pdu_list[rach_ind->number_of_pdus++] = (nfapi_nr_prach_indication_pdu_t){
+          .phy_cell_id = gNB->gNB_config.cell_config.phy_cell_id.value,
+          .symbol_index = prachStartSymbol,
+          .slot_index = slot,
+          .freq_index = prach_pdu->num_ra,
+          .avg_rssi = max(0, min(254, 128 + res.max_preamble_energy / 5)),
+          .avg_snr = 0xff, // invalid for now
+      };
     }
     // PRACH noise estimate: set by the first NUM_PRACH_RX_FOR_NOISE_ESTIMATE occasions only (the MAC does not broadcast the
     // MIB before, so they contain only noise). Without any energy in them (-900, e.g. rfsim or vrtsim without noise), I0

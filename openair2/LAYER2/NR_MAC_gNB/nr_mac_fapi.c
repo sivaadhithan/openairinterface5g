@@ -43,6 +43,8 @@ int nr_mac_handle_rach_indication(const nfapi_nr_rach_indication_t *rach_ind)
     // several UEs can send a preamble in the same occasion. In 2-step RA only one is kept: one MsgA PUSCH is scheduled
     // per occasion and its reception finds one RA process by RA-RNTI, the others would stay in the RA list
     const int num_preamble = two_step ? min(rach->num_preamble, 1) : rach->num_preamble;
+    if (rach->num_preamble == 0 && !two_step)
+      nr_initiate_ra_backoff(nrmac, cell, rach_ind->sfn, rach_ind->slot, rach->freq_index, rach->symbol_index);
     for (int p = 0; p < num_preamble; p++)
       nr_initiate_ra_proc(nrmac,
                           cell,

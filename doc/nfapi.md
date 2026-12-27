@@ -65,6 +65,11 @@ When using RFsim, the system might run slower than in monolithic. This is
 because the PNF needs to slow down the execution time of a specific slot,
 because it has to send a Slot.indication to the VNF for scheduling.
 
+A PRACH occasion with energy but without distinct preamble (collision of many
+UEs) gives a RACH.indication PDU with zero preambles: the MAC answers with a
+RAR that has only a Backoff Indicator (TS 38.321 6.1.5). A PHY that does not
+send such PDUs only loses this overload protection.
+
 ## Configuration
 
 Both PNF and VNF are run through the `nr-softmodem` executable. The type of

@@ -119,6 +119,8 @@ void nr_schedule_RA(gNB_MAC_INST *mac,
                     nfapi_nr_dl_tti_request_t *DL_req,
                     nfapi_nr_tx_data_request_t *TX_req);
 
+void nr_initiate_ra_backoff(gNB_MAC_INST *nr_mac, nr_cell_sched_t *cell, frame_t frame, int slot, int freq_index, int symbol);
+
 void nr_initiate_ra_proc(gNB_MAC_INST *nr_mac,
                          nr_cell_sched_t *cell,
                          frame_t frameP,

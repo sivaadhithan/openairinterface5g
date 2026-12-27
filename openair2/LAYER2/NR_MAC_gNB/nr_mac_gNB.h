@@ -358,6 +358,8 @@ typedef struct {
   nr_ra_type_t ra_type;
   /// CFRA flag
   bool cfra;
+  /// RAR with only a Backoff Indicator: no preamble was resolved in the occasion
+  bool backoff_only;
 } NR_RA_t;
 
 /*! \brief gNB common channels */
@@ -1434,6 +1436,10 @@ typedef struct nr_cell_sched_s {
 
   /// Physical cell description: ServingCellConfigCommon, VRB maps, MIB/SIB1, PRACH
   NR_COMMON_channels_t common_channels;
+
+  /// Backoff Indicator of the RARs (index in TS 38.321 Table 7.2-1) and frame of its last change
+  int ra_bi;
+  frame_t ra_bi_frame;
 
   /// Running PDU index for BCH/DLSCH building within one slot
   uint16_t pdu_index;

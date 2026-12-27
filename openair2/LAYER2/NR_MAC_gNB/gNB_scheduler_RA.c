@@ -766,6 +766,58 @@ static unsigned int get_slot_RA(const NR_ServingCellConfigCommon_t *scc,
   return slot_RA;
 }
 
+#define RA_BI_MIN 5 // 60 ms, longer than the period of the PRACH occasions of most configurations
+#define RA_BI_MAX 12 // 960 ms
+
+/** @brief Backoff Indicator for the current load: one step down per 320 ms without unresolved PRACH occasion */
+static int get_ra_bi(nr_cell_sched_t *cell, frame_t frame)
+{
+  cell->ra_bi = max(cell->ra_bi, RA_BI_MIN);
+  while (cell->ra_bi > RA_BI_MIN && ((frame - cell->ra_bi_frame + MAX_FRAME_NUMBER) % MAX_FRAME_NUMBER) >= 32) {
+    cell->ra_bi--;
+    cell->ra_bi_frame = (cell->ra_bi_frame + 32) % MAX_FRAME_NUMBER;
+  }
+  return cell->ra_bi;
+}
+
+/** @brief PRACH occasion with energy but no resolved preamble: too many UEs collided
+ * Prepare a RAR with only a Backoff Indicator (TS 38.321 6.1.5): every UE that sent a preamble there monitors its RA-RNTI
+ * and applies the backoff, whatever its preamble (5.1.4). Without any RAR they would all retry at once. */
+void nr_initiate_ra_backoff(gNB_MAC_INST *nr_mac, nr_cell_sched_t *cell, frame_t frame, int slot, int freq_index, int symbol)
+{
+  if (!IS_SA_MODE(get_softmodem_params()))
+    return;
+  // one step up per 40 ms at most
+  const int bi = get_ra_bi(cell, frame);
+  if (bi == RA_BI_MIN || ((frame - cell->ra_bi_frame + MAX_FRAME_NUMBER) % MAX_FRAME_NUMBER) >= 4) {
+    cell->ra_bi = min(bi + 1, RA_BI_MAX);
+    cell->ra_bi_frame = frame;
+  }
+
+  // short-lived RA process: it ends with its RAR or with the RAR window
+  NR_COMMON_channels_t *cc = &cell->common_channels;
+  NR_ServingCellConfigCommon_t *scc = cc->ServingCellConfigCommon;
+  rnti_t rnti;
+  if (!nr_mac_get_new_rnti(&nr_mac->UE_info, scc, &rnti))
+    return;
+  NR_UE_info_t *UE = get_new_nr_ue_inst(&nr_mac->UE_info.uid_allocator, rnti, NULL, cell);
+  if (!add_new_ra_ue(&nr_mac->UE_info, UE)) {
+    release_ra_ue_inst(&nr_mac->UE_info.uid_allocator, UE);
+    return;
+  }
+  NR_RACH_ConfigCommon_t *rach_ConfigCommon = scc->uplinkConfigCommon->initialUplinkBWP->rach_ConfigCommon->choice.setup;
+  NR_RA_t *ra = UE->ra;
+  ra->backoff_only = true;
+  ra->preamble_frame = frame;
+  ra->preamble_slot = slot;
+  ra->RA_rnti = nr_get_ra_rnti(symbol, get_slot_RA(scc, rach_ConfigCommon, NULL, cc->frame_type, slot), freq_index, 0);
+  ra->ra_type = RA_4_STEP;
+  ra->ra_state = nrRA_Msg2;
+  const int n_ssb = ssb_index_from_prach(cell, frame, slot, 0, freq_index, symbol);
+  UE->UE_beam_index = get_beam_from_ssbidx(cell, cc->ssb_index[n_ssb]);
+  configure_UE_BWP(cell, scc, UE, true, NR_SearchSpace__searchSpaceType_PR_common, -1, -1);
+}
+
 void nr_initiate_ra_proc(gNB_MAC_INST *nr_mac,
                          nr_cell_sched_t *cell,
                          frame_t frame,
@@ -1225,7 +1277,7 @@ static bool get_feasible_msg3_tda(nr_cell_sched_t *cell,
 // - sending only 1 RAR subPDU
 // - UL Grant: hardcoded CSI, TPC, time alloc
 // - padding
-static void nr_fill_rar(NR_UE_info_t *UE, uint8_t *dlsch_buffer, nfapi_nr_pusch_pdu_t *pusch_pdu)
+static void nr_fill_rar(NR_UE_info_t *UE, int bi, uint8_t *dlsch_buffer, nfapi_nr_pusch_pdu_t *pusch_pdu)
 {
   NR_RA_t *ra = UE->ra;
   LOG_D(NR_MAC,
@@ -1247,7 +1299,7 @@ static void nr_fill_rar(NR_UE_info_t *UE, uint8_t *dlsch_buffer, nfapi_nr_pusch_
   rarbi->E = 1;
   rarbi->T = 0;
   rarbi->R = 0;
-  rarbi->BI = 5;
+  rarbi->BI = bi;
 
   /// E/T/RAPID subheader ///
   // E = 0, one only RAR, first and last
@@ -1464,7 +1516,7 @@ nr_add_msg3(nr_cell_sched_t *cell, frame_t frameP, slot_t slotP, NR_UE_info_t *U
   future_ul_tti_req->n_pdus += 1;
 
   // calling function to fill rar message
-  nr_fill_rar(UE, RAR_pdu, pusch_pdu);
+  nr_fill_rar(UE, get_ra_bi(cell, frameP), RAR_pdu, pusch_pdu);
 }
 
 static bool check_msg2_monitoring(const NR_SearchSpace_t *ss, int slots_per_frame, int current_frame, int current_slot)
@@ -1730,22 +1782,24 @@ static bool nr_generate_Msg2(gNB_MAC_INST *nr_mac,
   // §5.1.4 does not clearly exclude Msg3, and UL TA might still be useful.
   // Before the change in this commit, we used CFRA but required Msg3, which
   // COTS UE would often (but not always) send.
-  int msg3_bwp_start, msg3_bwp_size;
-  get_msg3_bwp(UE, &msg3_bwp_start, &msg3_bwp_size);
-  bool ret = get_feasible_msg3_tda(cell,
-                                   get_delta_for_k2(ul_bwp->scs),
-                                   ul_bwp->tdaList_Common,
-                                   frameP,
-                                   slotP,
-                                   ra,
-                                   UE->UE_beam_index,
-                                   max(8, cell->min_grant_prb), // as nr_get_Msg3alloc()
-                                   msg3_bwp_start,
-                                   msg3_bwp_size);
-  if (!ret || ra->Msg3_tda_id > 15) {
-    LOG_D(NR_MAC, "UE RNTI %04x %d.%d: infeasible Msg3 TDA\n", UE->rnti, frameP, slotP);
-    reset_beam_status(&cell->beam_info, frameP, slotP, UE->UE_beam_index, n_slots_frame, beam.new_beam);
-    return false;
+  if (!ra->backoff_only) {
+    int msg3_bwp_start, msg3_bwp_size;
+    get_msg3_bwp(UE, &msg3_bwp_start, &msg3_bwp_size);
+    bool ret = get_feasible_msg3_tda(cell,
+                                     get_delta_for_k2(ul_bwp->scs),
+                                     ul_bwp->tdaList_Common,
+                                     frameP,
+                                     slotP,
+                                     ra,
+                                     UE->UE_beam_index,
+                                     max(8, cell->min_grant_prb), // as nr_get_Msg3alloc()
+                                     msg3_bwp_start,
+                                     msg3_bwp_size);
+    if (!ret || ra->Msg3_tda_id > 15) {
+      LOG_D(NR_MAC, "UE RNTI %04x %d.%d: infeasible Msg3 TDA\n", UE->rnti, frameP, slotP);
+      reset_beam_status(&cell->beam_info, frameP, slotP, UE->UE_beam_index, n_slots_frame, beam.new_beam);
+      return false;
+    }
   }
 
   NR_ControlResourceSet_t *coreset = sched_ctrl->coreset;
@@ -1800,8 +1854,7 @@ static bool nr_generate_Msg2(gNB_MAC_INST *nr_mac,
   }
 
   // get an actual Msg3 allocation in CBRA
-  bool msg3_ret = nr_get_Msg3alloc(cell, slotP, frameP, UE);
-  if (!msg3_ret) {
+  if (!ra->backoff_only && !nr_get_Msg3alloc(cell, slotP, frameP, UE)) {
     reset_beam_status(&cell->beam_info, ra->Msg3_frame, ra->Msg3_slot, UE->UE_beam_index, n_slots_frame, ra->Msg3_beam.new_beam);
     reset_beam_status(&cell->beam_info, frameP, slotP, UE->UE_beam_index, n_slots_frame, beam.new_beam);
     return false;
@@ -1891,33 +1944,40 @@ static bool nr_generate_Msg2(gNB_MAC_INST *nr_mac,
   // DL TX request
   nfapi_nr_pdu_t *tx_req = &TX_req->pdu_list[TX_req->Number_of_PDUs];
 
-  // If CFRA: 38.321 §5.1.4 does not clearly say (to me) if UL grant should be
-  // dropped or not, and COTS UE would often send Msg3 if we configured CFRA
-  // but required Msg3. Also, "if RAR includes a MAC subPDU with RAPID: [...]
-  // indicate the reception of an acknowledgement for SI request to upper
-  // layers." which is not the case here.
-  nr_add_msg3(cell, frameP, slotP, UE, (uint8_t *)&tx_req->TLVs[0].value.direct[0], beam.idx);
+  if (ra->backoff_only) {
+    uint8_t *rar = (uint8_t *)&tx_req->TLVs[0].value.direct[0];
+    memset(rar, 0, TBS);
+    *(NR_RA_HEADER_BI *)rar = (NR_RA_HEADER_BI){.BI = get_ra_bi(cell, frameP)}; // E = 0: no other subPDU, padding
+    LOG_I(NR_MAC, "%d.%d RAR with only a Backoff Indicator, RA-RNTI %04x BI %d\n", frameP, slotP, ra->RA_rnti, cell->ra_bi);
+  } else {
+    // If CFRA: 38.321 §5.1.4 does not clearly say (to me) if UL grant should be
+    // dropped or not, and COTS UE would often send Msg3 if we configured CFRA
+    // but required Msg3. Also, "if RAR includes a MAC subPDU with RAPID: [...]
+    // indicate the reception of an acknowledgement for SI request to upper
+    // layers." which is not the case here.
+    nr_add_msg3(cell, frameP, slotP, UE, (uint8_t *)&tx_req->TLVs[0].value.direct[0], beam.idx);
 
-  LOG_D(NR_MAC,
-        "UE %04x: %d.%d: Setting RA-Msg3 reception for SFN.Slot %d.%d\n",
-        UE->rnti,
-        frameP,
-        slotP,
-        ra->Msg3_frame,
-        ra->Msg3_slot);
+    LOG_D(NR_MAC,
+          "UE %04x: %d.%d: Setting RA-Msg3 reception for SFN.Slot %d.%d\n",
+          UE->rnti,
+          frameP,
+          slotP,
+          ra->Msg3_frame,
+          ra->Msg3_slot);
 
-  const int k2 = *ul_bwp->tdaList_Common->list.array[ra->Msg3_tda_id]->k2 + get_NTN_Koffset(scc);
-  start_ra_contention_resolution_timer(
-      ra,
-      scc->uplinkConfigCommon->initialUplinkBWP->rach_ConfigCommon->choice.setup->ra_ContentionResolutionTimer,
-      k2,
-      ul_bwp->scs);
-  if (ra->cfra) {
-    // During handover the gNB may miss the first repeated preamble. Allow two attempts.
-    const int association_slots = cc->association_period * cc->prach_info.x * n_slots_frame;
-    const int attempts = IS_SA_MODE(get_softmodem_params()) ? 2 : 1;
-    const int retry_slots = attempts * (get_response_window(rrc_ra_ResponseWindow) + association_slots) + 2 * k2;
-    ra->evict_timer = max(ra->evict_timer, retry_slots);
+    const int k2 = *ul_bwp->tdaList_Common->list.array[ra->Msg3_tda_id]->k2 + get_NTN_Koffset(scc);
+    start_ra_contention_resolution_timer(
+        ra,
+        scc->uplinkConfigCommon->initialUplinkBWP->rach_ConfigCommon->choice.setup->ra_ContentionResolutionTimer,
+        k2,
+        ul_bwp->scs);
+    if (ra->cfra) {
+      // During handover the gNB may miss the first repeated preamble. Allow two attempts.
+      const int association_slots = cc->association_period * cc->prach_info.x * n_slots_frame;
+      const int attempts = IS_SA_MODE(get_softmodem_params()) ? 2 : 1;
+      const int retry_slots = attempts * (get_response_window(rrc_ra_ResponseWindow) + association_slots) + 2 * k2;
+      ra->evict_timer = max(ra->evict_timer, retry_slots);
+    }
   }
 
   tx_req->PDU_index = pduindex;
@@ -1949,7 +2009,7 @@ static bool nr_generate_Msg2(gNB_MAC_INST *nr_mac,
 
   // After a CFRA RAR, wait for uplink data, another preamble or timer expiry.
   ra->ra_state = nrRA_WAIT_Msg3;
-  return false;
+  return ra->backoff_only; // nothing else to do then, release the RA process
 }
 
 static void nr_generate_Msg4_MsgB(gNB_MAC_INST *nr_mac,
@@ -2350,7 +2410,7 @@ void nr_schedule_RA(gNB_MAC_INST *mac,
           break;
         if (nr_generate_Msg2(mac, cell, frameP, slotP, UE, DL_req, TX_req))
           to_release[num_release++] = UE->rnti;
-        else if (ra->ra_state != nrRA_Msg2)
+        if (ra->ra_state == nrRA_WAIT_Msg3)
           msg2_rnti[num_msg2_rnti++] = ra->RA_rnti;
         break;
       }
