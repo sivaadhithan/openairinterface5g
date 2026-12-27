@@ -13,7 +13,6 @@
 #include "LAYER2/NR_MAC_COMMON/nr_mac.h"
 #include "LAYER2/NR_MAC_UE/mac_proto.h"
 #include <executables/softmodem-common.h>
-#include "executables/nr-uesoftmodem.h"
 #include "openair2/LAYER2/nr_rlc/nr_rlc_oai_api.h"
 
 int16_t get_prach_tx_power(NR_UE_MAC_INST_t *mac)
@@ -1065,12 +1064,10 @@ void nr_ra_succeeded(NR_UE_MAC_INST_t *mac, const frame_t frame, const int slot)
 
 void nr_ra_backoff_setting(RA_config_t *ra)
 {
-  // select a random backoff time according to a uniform distribution between 0 and the PREAMBLE_BACKOFF;
-  // without Backoff Indicator it is 0 (TS 38.321 5.1.4), or NO_GNB_RA_BACKOFF_LIMIT with --ra-backoff-no-bi
+  // select a random backoff time according to a uniform distribution between 0 and the PREAMBLE_BACKOFF (TS 38.321 5.1.4),
+  // which is 0 without Backoff Indicator
   uint32_t seed = (unsigned int)(rdtsc_oai() & ~0);
-  const int no_bi_limit = get_nrUE_params()->ra_backoff_no_bi ? NO_GNB_RA_BACKOFF_LIMIT : 0;
-  const int limit = ra->RA_backoff_limit ? ra->RA_backoff_limit : no_bi_limit;
-  uint32_t random_backoff = rand_r(&seed) % (limit + 1); // in slots
+  uint32_t random_backoff = rand_r(&seed) % (ra->RA_backoff_limit + 1); // in slots
   nr_timer_setup(&ra->RA_backoff_timer, random_backoff, 1);
   nr_timer_start(&ra->RA_backoff_timer);
 }
