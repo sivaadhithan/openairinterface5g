@@ -34,7 +34,8 @@ static NR_AccessStratumRelease_t get_uecap_release(int release)
 }
 
 // Maximum channel bandwidth (MHz) per band and SCS (15/30/60 kHz) for a single CC, 0 = SCS not defined
-// for the band. Transcribed from TS 38.101-1 v15.7.0 Table 5.3.5-1.
+// for the band. Transcribed from TS 38.101-1 v15.7.0 Table 5.3.5-1, and from v17.12.0 for the bands added since,
+// without the optional bandwidths and those only for an SCell.
 typedef struct {
   int band;
   int dl[3];
@@ -54,6 +55,15 @@ static const fr1_max_bw_t fr1_max_bw[] = {
     {81, {20, 20, 0}, {20, 20, 0}},       {82, {20, 20, 0}, {20, 20, 0}},       {83, {20, 20, 0}, {20, 20, 0}},
     {84, {20, 20, 20}, {20, 20, 20}},     {86, {40, 40, 40}, {40, 40, 40}},     {254, {15, 15, 15}, {15, 15, 15}},
     {255, {20, 20, 20}, {20, 20, 20}},    {256, {20, 20, 20}, {20, 20, 20}},
+    {13, {10, 10, 0}, {10, 10, 0}},       {14, {10, 10, 0}, {10, 10, 0}},       {18, {15, 15, 0}, {15, 15, 0}},
+    {24, {10, 10, 10}, {10, 10, 10}},     {26, {30, 30, 0}, {20, 20, 0}},       {29, {10, 10, 0}, {10, 10, 0}},
+    {30, {10, 10, 0}, {10, 10, 0}},       {46, {40, 80, 80}, {40, 80, 80}},     {47, {40, 40, 40}, {40, 40, 40}},
+    {48, {40, 40, 40}, {40, 40, 40}},     {53, {10, 10, 10}, {10, 10, 10}},     {65, {50, 50, 50}, {50, 50, 50}},
+    {67, {20, 20, 0}, {20, 20, 0}},       {85, {15, 15, 0}, {15, 15, 0}},       {89, {20, 20, 0}, {20, 20, 0}},
+    {90, {50, 100, 100}, {50, 100, 100}}, {91, {5, 0, 0}, {10, 0, 0}},          {92, {20, 20, 0}, {20, 20, 0}},
+    {93, {5, 0, 0}, {10, 0, 0}},          {94, {20, 20, 0}, {20, 20, 0}},       {95, {15, 15, 15}, {15, 15, 15}},
+    {96, {40, 80, 80}, {40, 80, 80}},     {100, {5, 0, 0}, {5, 0, 0}},          {101, {10, 10, 0}, {10, 10, 0}},
+    {102, {40, 80, 80}, {40, 80, 80}},    {104, {50, 100, 100}, {50, 100, 100}},
 };
 
 /* 0 if the band / SCS combination is not in the table (band missing, or SCS not defined for the band) */
@@ -290,11 +300,12 @@ void nr_rrc_ue_update_capability(OAI_NR_UECapability_t *UECap,
   if (!allowed)
     LOG_W(NR_RRC, "band n%d not in the received frequencyBandListFilter: no band combinations will be generated\n", nr_band);
 
-  /* a band / SCS combination that is not in the table is not supported */
+  /* a band / SCS combination that is not in the table is not supported: report the smallest bandwidth */
   const bool is_fr2 = nr_band >= 257;
   const int dl_mhz = max_channel_bw_mhz(nr_band, is_fr2, scs, true);
   const int ul_mhz = max_channel_bw_mhz(nr_band, is_fr2, scs, false);
-  AssertFatal(dl_mhz > 0 && ul_mhz > 0, "band n%d with SCS %d is not in the channel bandwidth table\n", nr_band, scs);
+  if (dl_mhz == 0 || ul_mhz == 0)
+    LOG_E(NR_RRC, "band n%d with SCS index %d is not in the channel bandwidth table\n", nr_band, scs);
 
   /*
    * Known limitation: if the band is not in the frequencyBandListFilter, 5.6.1.4 of 331 gives an empty candidate
