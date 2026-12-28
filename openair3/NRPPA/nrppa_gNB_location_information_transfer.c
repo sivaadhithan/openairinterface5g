@@ -1166,6 +1166,10 @@ int nrppa_gNB_trp_information_response(instance_t instance, MessageDef *msg_p)
   DevAssert(msg_p);
   nrppa_trp_information_resp_t *resp = &NRPPA_TRP_INFORMATION_RESP(msg_p);
   nrppa_gNB_ue_context_t *ue_info = nrppa_detach_ue_context(resp->transaction_id);
+  if (!ue_info) { // already answered, e.g. by another DU
+    free_nrppa_trp_information_response(resp);
+    return -1;
+  }
 
   if (ue_info->gNB_ue_ngap_id != 0 && ue_info->amf_ue_ngap_id != 0) {
     LOG_E(NRPPA, "Illegal gNB_ue_ngap_id %d and amf_ue_ngap_id %ld\n", ue_info->gNB_ue_ngap_id, ue_info->amf_ue_ngap_id);
@@ -1282,6 +1286,10 @@ int nrppa_gNB_positioning_information_response(instance_t instance, MessageDef *
   DevAssert(msg_p);
   nrppa_positioning_information_resp_t *resp = &NRPPA_POSITIONING_INFORMATION_RESP(msg_p);
   nrppa_gNB_ue_context_t *ue_info = nrppa_detach_ue_context(resp->transaction_id);
+  if (!ue_info) { // already answered, e.g. by another DU
+    free_nrppa_positioning_information_response(resp);
+    return -1;
+  }
 
   if (ue_info->gNB_ue_ngap_id <= 0 && ue_info->amf_ue_ngap_id <= 0) {
     LOG_E(NRPPA, "Illegal gNB_ue_ngap_id %d and amf_ue_ngap_id %ld\n", ue_info->gNB_ue_ngap_id, ue_info->amf_ue_ngap_id);
@@ -1399,6 +1407,8 @@ int nrppa_gNB_positioning_activation_response(instance_t instance, MessageDef *m
   DevAssert(msg_p);
   nrppa_positioning_activation_resp_t *resp = &NRPPA_POSITIONING_ACTIVATION_RESP(msg_p);
   nrppa_gNB_ue_context_t *ue_info = nrppa_detach_ue_context(resp->transaction_id);
+  if (!ue_info) // already answered, e.g. by another DU
+    return -1;
 
   if (ue_info->gNB_ue_ngap_id <= 0 && ue_info->amf_ue_ngap_id <= 0) {
     LOG_E(NRPPA, "Illegal gNB_ue_ngap_id %d and amf_ue_ngap_id %ld\n", ue_info->gNB_ue_ngap_id, ue_info->amf_ue_ngap_id);
@@ -1464,6 +1474,8 @@ int nrppa_gNB_trp_information_failure(instance_t instance, MessageDef *msg_p)
   DevAssert(msg_p);
   nrppa_trp_information_failure_t *fail = &NRPPA_TRP_INFORMATION_FAILURE(msg_p);
   nrppa_gNB_ue_context_t *ue_info = nrppa_detach_ue_context(fail->transaction_id);
+  if (!ue_info) // already answered, e.g. by another DU
+    return -1;
 
   if (ue_info->gNB_ue_ngap_id != 0 && ue_info->amf_ue_ngap_id != 0) {
     LOG_E(NRPPA, "Illegal gNB_ue_ngap_id %d and amf_ue_ngap_id %ld\n", ue_info->gNB_ue_ngap_id, ue_info->amf_ue_ngap_id);

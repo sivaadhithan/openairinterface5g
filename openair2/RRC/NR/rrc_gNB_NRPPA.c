@@ -1097,9 +1097,13 @@ void rrc_gNB_process_positioning_information_request(gNB_RRC_INST *rrc, const nr
 
 void rrc_CU_process_positioning_information_response(f1ap_positioning_information_resp_t *f1ap_msg)
 {
+  nrppa_gNB_ue_context_t *nrppa_ue_context = nrppa_get_context_by_ue_id(f1ap_msg->gNB_CU_ue_id);
+  if (!nrppa_ue_context) {
+    LOG_E(NR_RRC, "UE %u: Positioning Information Response without request, ignored\n", f1ap_msg->gNB_CU_ue_id);
+    return;
+  }
   MessageDef *msg_resp = itti_alloc_new_message(TASK_RRC_GNB, 0, NRPPA_POSITIONING_INFORMATION_RESP);
   nrppa_positioning_information_resp_t *nrppa_msg = &NRPPA_POSITIONING_INFORMATION_RESP(msg_resp);
-  nrppa_gNB_ue_context_t *nrppa_ue_context = nrppa_get_context_by_ue_id(f1ap_msg->gNB_CU_ue_id);
   nrppa_msg->transaction_id = nrppa_ue_context->transaction_id;
   if (f1ap_msg->srs_configuration) {
     nrppa_msg->srs_configuration = calloc_or_fail(1, sizeof(*nrppa_msg->srs_configuration));
@@ -1149,9 +1153,13 @@ void rrc_gNB_process_positioning_activation_request(gNB_RRC_INST *rrc, const nrp
 
 void rrc_CU_process_positioning_activation_response(f1ap_positioning_activation_resp_t *f1ap_msg)
 {
+  nrppa_gNB_ue_context_t *nrppa_ue_context = nrppa_get_context_by_ue_id(f1ap_msg->gNB_CU_ue_id);
+  if (!nrppa_ue_context) {
+    LOG_E(NR_RRC, "UE %u: Positioning Activation Response without request, ignored\n", f1ap_msg->gNB_CU_ue_id);
+    return;
+  }
   MessageDef *msg_resp = itti_alloc_new_message(TASK_RRC_GNB, 0, NRPPA_POSITIONING_ACTIVATION_RESP);
   nrppa_positioning_activation_resp_t *nrppa_msg = &NRPPA_POSITIONING_ACTIVATION_RESP(msg_resp);
-  nrppa_gNB_ue_context_t *nrppa_ue_context = nrppa_get_context_by_ue_id(f1ap_msg->gNB_CU_ue_id);
   nrppa_msg->transaction_id = nrppa_ue_context->transaction_id;
   LOG_I(NR_RRC, "Sending NRPPA_POSITIONING_ACTIVATION_RESP to TASK_NRPPA\n");
   itti_send_msg_to_task(TASK_NRPPA, 0, msg_resp);

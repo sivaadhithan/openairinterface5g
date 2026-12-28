@@ -1035,6 +1035,10 @@ int nrppa_gNB_measurement_response(instance_t instance, MessageDef *msg_p)
   DevAssert(msg_p);
   nrppa_measurement_resp_t *resp = &NRPPA_MEASUREMENT_RESP(msg_p);
   nrppa_gNB_ue_context_t *ue_info = nrppa_detach_ue_context(resp->transaction_id);
+  if (!ue_info) { // already answered, e.g. by another DU
+    free_nrppa_measurement_resp(resp);
+    return -1;
+  }
 
   if (ue_info->gNB_ue_ngap_id != 0 && ue_info->amf_ue_ngap_id != 0) {
     LOG_E(NRPPA, "Illegal gNB_ue_ngap_id %d and amf_ue_ngap_id %ld\n", ue_info->gNB_ue_ngap_id, ue_info->amf_ue_ngap_id);
@@ -1130,6 +1134,8 @@ int nrppa_gNB_measurement_failure(instance_t instance, MessageDef *msg_p)
   DevAssert(msg_p);
   nrppa_measurement_failure_t *fail = &NRPPA_MEASUREMENT_FAILURE(msg_p);
   nrppa_gNB_ue_context_t *ue_info = nrppa_detach_ue_context(fail->transaction_id);
+  if (!ue_info) // already answered, e.g. by another DU
+    return -1;
 
   if (ue_info->gNB_ue_ngap_id != 0 && ue_info->amf_ue_ngap_id != 0) {
     LOG_E(NRPPA, "Illegal gNB_ue_ngap_id %d and amf_ue_ngap_id %ld\n", ue_info->gNB_ue_ngap_id, ue_info->amf_ue_ngap_id);
