@@ -197,7 +197,7 @@ static bool nr_initiate_handover(const gNB_RRC_INST *rrc,
     // Save the GTP-U tunnel info for source DU before process UE context setup request/response
     // since tunnel info will be updated by calling store_du_f1u_tunnel() in rrc_CU_process_ue_context_setup_response()
     FOR_EACH_SEQ_ARR(drb_t *, drb, &ue->drbs) {
-      ho_ctx->source->old_du_tunnel_config = drb->du_tunnel_config;
+      ho_ctx->source->old_du_tunnel_config[drb->drb_id - 1] = drb->du_tunnel_config;
     }
 
     // Store the old CellGroupConfig for reestablishment

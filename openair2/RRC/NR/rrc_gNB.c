@@ -1551,7 +1551,7 @@ static void f1u_dl_gtp_rollback(gNB_RRC_UE_t *UE)
   DevAssert(UE->ho_context->source != NULL);
 
   FOR_EACH_SEQ_ARR(drb_t *, drb, &UE->drbs) {
-    drb->du_tunnel_config = UE->ho_context->source->old_du_tunnel_config;
+    drb->du_tunnel_config = UE->ho_context->source->old_du_tunnel_config[drb->drb_id - 1];
     LOG_W(NR_RRC, "DRB id %d rollback to tunnel TEID %x\n", drb->drb_id, drb->du_tunnel_config.teid);
   }
 }

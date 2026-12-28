@@ -49,8 +49,8 @@ typedef struct nr_ho_source_cu {
   ho_cancel_t ho_cancel;
   /// status transfer
   ho_status_transfer_t ho_status_transfer;
-  /// old (source) downlink tunnel
-  gtpu_tunnel_t old_du_tunnel_config;
+  /// old (source) downlink tunnel of each DRB, at index drb_id - 1
+  gtpu_tunnel_t old_du_tunnel_config[MAX_DRBS_PER_UE];
 } nr_ho_source_cu_t;
 
 /* acknowledgement of handover request. buf+len is the RRC Reconfiguration */
