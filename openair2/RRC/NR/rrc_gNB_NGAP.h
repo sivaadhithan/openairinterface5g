@@ -23,6 +23,9 @@ extern mui_t rrc_gNB_mui;
 
 void rrc_gNB_send_NGAP_NAS_FIRST_REQ(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE, NR_RRCSetupComplete_IEs_t *rrcSetupComplete);
 
+/* UP algorithms and keys of the UE, for the CU-UP */
+void fill_security_info(const gNB_RRC_INST *rrc, const gNB_RRC_UE_t *UE, security_information_t *secInfo);
+
 int rrc_gNB_process_NGAP_INITIAL_CONTEXT_SETUP_REQ(MessageDef *msg_p, instance_t instance);
 
 void rrc_gNB_send_NGAP_INITIAL_CONTEXT_SETUP_RESP(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE);

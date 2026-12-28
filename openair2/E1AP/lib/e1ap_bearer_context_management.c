@@ -36,6 +36,8 @@ static bool e1_decode_security_indication(const E1AP_SecurityIndication_t *in, s
 {
   // Confidentiality Protection Indication (M)
   out->confidentialityProtectionIndication = in->confidentialityProtectionIndication;
+  // Integrity Protection Indication (M)
+  out->integrityProtectionIndication = in->integrityProtectionIndication;
   // Maximum Integrity Protected Data Rate (Conditional)
   if (in->integrityProtectionIndication != SECURITY_NOT_NEEDED) {
     if (in->maximumIPdatarate)
@@ -1523,6 +1525,11 @@ static E1AP_PDU_Session_Resource_To_Modify_Item_t e1_encode_pdu_session_to_mod_i
 {
   E1AP_PDU_Session_Resource_To_Modify_Item_t out = {0};
   out.pDU_Session_ID = in->sessionId;
+  // Security Indication (O)
+  if (in->securityIndication) {
+    asn1cCalloc(out.securityIndication, sec);
+    *sec = e1_encode_security_indication(in->securityIndication);
+  }
   // DRB To Setup List (O)
   if (in->numDRB2Setup > 0) {
     asn1cCalloc(out.dRB_To_Setup_List_NG_RAN, drb2Setup_List);
@@ -1919,6 +1926,11 @@ static bool e1_decode_pdu_session_to_mod_item(const E1AP_PDU_Session_Resource_To
 {
   // PDU Session ID
   out->sessionId = in->pDU_Session_ID;
+  // Security Indication (O)
+  if (in->securityIndication) {
+    out->securityIndication = calloc_or_fail(1, sizeof(*out->securityIndication));
+    CHECK_E1AP_DEC(e1_decode_security_indication(in->securityIndication, out->securityIndication));
+  }
   // DRB To Setup List (O)
   if (in->dRB_To_Setup_List_NG_RAN)
     CHECK_E1AP_DEC(e1_decode_drb_to_setup_list(in->dRB_To_Setup_List_NG_RAN, &out->numDRB2Setup, out->DRBnGRanList));

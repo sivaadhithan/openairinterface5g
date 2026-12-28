@@ -305,6 +305,22 @@ static qos_flow_to_setup_t fill_e1_qos_flow_to_setup(const pdusession_level_qos_
   return qos_flow;
 }
 
+void fill_security_info(const gNB_RRC_INST *rrc, const gNB_RRC_UE_t *UE, security_information_t *secInfo)
+{
+  secInfo->cipheringAlgorithm = rrc->security.do_drb_ciphering ? UE->ciphering_algorithm : 0;
+  secInfo->integrityProtectionAlgorithm = rrc->security.do_drb_integrity ? UE->integrity_algorithm : 0;
+  nr_derive_key(UP_ENC_ALG, secInfo->cipheringAlgorithm, UE->kgnb, (uint8_t *)secInfo->encryptionKey);
+  nr_derive_key(UP_INT_ALG, secInfo->integrityProtectionAlgorithm, UE->kgnb, (uint8_t *)secInfo->integrityProtectionKey);
+}
+
+static security_indication_t get_security_indication(const nr_security_configuration_t *security)
+{
+  return (security_indication_t){
+      .integrityProtectionIndication = security->do_drb_integrity ? SECURITY_REQUIRED : SECURITY_NOT_NEEDED,
+      .confidentialityProtectionIndication = security->do_drb_ciphering ? SECURITY_REQUIRED : SECURITY_NOT_NEEDED,
+  };
+}
+
 /** @brief Fills E1 PDU Session to Setup item IE */
 static pdu_session_to_setup_t fill_e1_pdusession_to_setup(const pdusession_t *session, const nr_security_configuration_t *security)
 {
@@ -314,9 +330,7 @@ static pdu_session_to_setup_t fill_e1_pdusession_to_setup(const pdusession_t *se
   // NSSAI
   pdu.nssai = session->nssai;
   // Security indication
-  security_indication_t *sec = &pdu.securityIndication;
-  sec->integrityProtectionIndication = security->do_drb_integrity ? SECURITY_REQUIRED : SECURITY_NOT_NEEDED;
-  sec->confidentialityProtectionIndication = security->do_drb_ciphering ? SECURITY_REQUIRED : SECURITY_NOT_NEEDED;
+  pdu.securityIndication = get_security_indication(security);
   // UP TL information
   const gtpu_tunnel_t *n3_incoming = &session->n3_incoming;
   pdu.UP_TL_information.teId = n3_incoming->teid;
@@ -374,8 +388,6 @@ bool trigger_bearer_setup(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE, uint64_t ueAggMax
   // E1 Bearer Context Setup Request
   e1ap_bearer_setup_req_t bearer_req = {
       .gNB_cu_cp_ue_id = UE->rrc_ue_id,
-      .secInfo.cipheringAlgorithm = rrc->security.do_drb_ciphering ? UE->ciphering_algorithm : 0,
-      .secInfo.integrityProtectionAlgorithm = rrc->security.do_drb_integrity ? UE->integrity_algorithm : 0,
       .ueDlAggMaxBitRate = ueAggMaxBitRateDownlink,
       .anl = activity_notification_level_pdu_session,
   };
@@ -401,9 +413,7 @@ bool trigger_bearer_setup(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE, uint64_t ueAggMax
     bearer_req.pduSession = calloc_or_fail(n_to_setup, sizeof(*bearer_req.pduSession));
   }
 
-  security_information_t *secInfo = &bearer_req.secInfo;
-  nr_derive_key(UP_ENC_ALG, secInfo->cipheringAlgorithm, UE->kgnb, (uint8_t *)secInfo->encryptionKey);
-  nr_derive_key(UP_INT_ALG, secInfo->integrityProtectionAlgorithm, UE->kgnb, (uint8_t *)secInfo->integrityProtectionKey);
+  fill_security_info(rrc, UE, &bearer_req.secInfo);
 
   e1ap_nssai_t cuup_nssai = {0};
   // Fill allocated array with collected PDU sessions
@@ -1249,6 +1259,22 @@ static void nr_rrc_update_pdusession(gNB_RRC_INST *rrc,
   nr_rrc_send_e1_after_qos_update(UE, session, e1_req, drb_needs_e1_refresh);
 }
 
+/** @brief Give the CU-UP the security of the DRBs that a modification sets up: without it, their PDCP entities have none */
+static void add_e1_security(const gNB_RRC_INST *rrc, const gNB_RRC_UE_t *UE, e1ap_bearer_mod_req_t *req)
+{
+  for (int i = 0; i < req->numPDUSessionsMod; i++) {
+    pdu_session_to_mod_t *mod = &req->pduSessionMod[i];
+    if (mod->numDRB2Setup == 0)
+      continue;
+    mod->securityIndication = malloc_or_fail(sizeof(*mod->securityIndication));
+    *mod->securityIndication = get_security_indication(&rrc->security);
+    if (!req->secInfo) {
+      req->secInfo = calloc_or_fail(1, sizeof(*req->secInfo));
+      fill_security_info(rrc, UE, req->secInfo);
+    }
+  }
+}
+
 //------------------------------------------------------------------------------
 /** @brief Handle abnormal conditions in PDU Session Modify procedure.
  * Send a response with failed of PDU sessions only, for all PDU Sessions in the request */
@@ -1344,6 +1370,7 @@ int rrc_gNB_process_NGAP_PDUSESSION_MODIFY_REQ(const ngap_pdusession_modify_req_
     if (e1_req.numPDUSessionsMod > 0 && ue_associated_to_cuup(UE)) {
       e1_req.gNB_cu_cp_ue_id = UE->rrc_ue_id;
       e1_req.gNB_cu_up_ue_id = UE->rrc_ue_id;
+      add_e1_security(rrc, UE, &e1_req);
       sctp_assoc_t assoc_id = get_existing_cuup_for_ue(UE);
       rrc->cucp_cuup.bearer_context_mod(assoc_id, &e1_req);
     }

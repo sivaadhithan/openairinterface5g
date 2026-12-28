@@ -713,11 +713,20 @@ static void test_bearer_context_modification_request(void)
       .numDRB2Setup = 1,
       .DRBnGRanList[0] = drb_to_setup_3,
   };
+  security_indication_t sec_ind = {.integrityProtectionIndication = SECURITY_NOT_NEEDED,
+                                   .confidentialityProtectionIndication = SECURITY_PREFERRED};
+  pdusession_mod_item_2.securityIndication = malloc_or_fail(sizeof(sec_ind));
+  *pdusession_mod_item_2.securityIndication = sec_ind;
+  sec_ind.integrityProtectionIndication = SECURITY_PREFERRED;
+  sec_ind.maxIPrate = 1;
+  pdusession_mod_item_3.securityIndication = malloc_or_fail(sizeof(sec_ind));
+  *pdusession_mod_item_3.securityIndication = sec_ind;
 
   // Initialize the Bearer Context Modification Request
   e1ap_bearer_mod_req_t orig = {
       .gNB_cu_cp_ue_id = 0x1234,
       .gNB_cu_up_ue_id = 0x5678,
+      .secInfo = calloc_or_fail(1, sizeof(*orig.secInfo)),
       .ueDlAggMaxBitRate = malloc_or_fail(sizeof(*orig.ueDlAggMaxBitRate)),
       .ueDlMaxIPBitRate = malloc_or_fail(sizeof(*orig.ueDlMaxIPBitRate)),
       .bearerContextStatus = malloc_or_fail(sizeof(*orig.bearerContextStatus)),
@@ -736,6 +745,10 @@ static void test_bearer_context_modification_request(void)
   orig.pduSessionRem = calloc_or_fail(2, sizeof(*orig.pduSessionRem));
   orig.pduSessionRem[0] = pdu_session_to_remove;
   orig.pduSessionRem[1] = pdu_session_to_remove_2;
+  orig.secInfo->cipheringAlgorithm = 2;
+  orig.secInfo->integrityProtectionAlgorithm = 1;
+  memset(orig.secInfo->encryptionKey, 0xAB, sizeof(orig.secInfo->encryptionKey));
+  memset(orig.secInfo->integrityProtectionKey, 0xCD, sizeof(orig.secInfo->integrityProtectionKey));
   *orig.bearerContextStatus = BEARER_SUSPEND;
   *orig.inactivityTimer = 1000;
 
