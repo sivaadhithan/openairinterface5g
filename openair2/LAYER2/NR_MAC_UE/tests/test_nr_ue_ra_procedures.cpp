@@ -295,6 +295,47 @@ TEST(test_rar, backoff_indicator_only)
   EXPECT_FALSE(ra->response_window_timer.suspended);
 }
 
+// TS 38.331, RACH-ConfigGeneric: ra-ResponseWindow is ignored if ra-ResponseWindow-v1610 or -v1700 is present
+TEST(test_init_ra, ra_response_window)
+{
+  NR_RACH_ConfigCommon_t rach = {};
+  long scs = 1;
+  rach.msg1_SubcarrierSpacing = &scs;
+  rach.rach_ConfigGeneric.ra_ResponseWindow = NR_RACH_ConfigGeneric__ra_ResponseWindow_sl20;
+  NR_UE_UL_BWP_t ul_bwp = {};
+  NR_UE_DL_BWP_t dl_bwp = {};
+  ul_bwp.scs = scs;
+  ul_bwp.channel_bandwidth = 40;
+  ul_bwp.rach_ConfigCommon = &rach;
+  auto window = [&]() {
+    NR_UE_MAC_INST_t mac = {};
+    mac.current_UL_BWP = &ul_bwp;
+    mac.current_DL_BWP = &dl_bwp;
+    mac.p_Max = 23;
+    mac.nr_band = 78;
+    mac.frame_structure.frame_type = TDD;
+    mac.frame_structure.numb_slots_frame = 20;
+    mac.frequency_range = FR1;
+    init_RA(&mac);
+    return mac.ra.response_window_setup_time;
+  };
+  EXPECT_EQ(window(), 20);
+
+  std::remove_pointer_t<decltype(rach.rach_ConfigGeneric.ext1)> ext1 = {};
+  long sl60 = NR_RACH_ConfigGeneric__ext1__ra_ResponseWindow_v1610_sl60;
+  rach.rach_ConfigGeneric.ext1 = &ext1;
+  EXPECT_EQ(window(), 20); // the extension is there for its other field
+  ext1.ra_ResponseWindow_v1610 = &sl60;
+  EXPECT_EQ(window(), 60);
+
+  std::remove_pointer_t<decltype(rach.rach_ConfigGeneric.ext2)> ext2 = {};
+  long sl320 = NR_RACH_ConfigGeneric__ext2__ra_ResponseWindow_v1700_sl320;
+  ext1.ra_ResponseWindow_v1610 = nullptr;
+  ext2.ra_ResponseWindow_v1700 = &sl320;
+  rach.rach_ConfigGeneric.ext2 = &ext2;
+  EXPECT_EQ(window(), 320);
+}
+
 int main(int argc, char **argv)
 {
   logInit();
