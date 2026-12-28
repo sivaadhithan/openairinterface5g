@@ -2351,6 +2351,7 @@ void rrc_gNB_send_NGAP_PATH_SWITCH_REQUEST(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE)
   }
 
   itti_send_msg_to_task(TASK_NGAP, rrc->module_id, msg_p);
+  UE->path_switch_pending = true;
 }
 
 int rrc_gNB_process_NGAP_PATH_SWITCH_REQUEST_ACKNOWLEDGE(gNB_RRC_INST *rrc,
@@ -2366,6 +2367,13 @@ int rrc_gNB_process_NGAP_PATH_SWITCH_REQUEST_ACKNOWLEDGE(gNB_RRC_INST *rrc,
     return -1;
   }
   gNB_RRC_UE_t *UE = &ue_ctx->ue_context;
+
+  /* the NH and NCC of the UE only change with a path switch (TS 33.501 6.9.2.3.2) */
+  if (!UE->path_switch_pending) {
+    LOG_E(NR_RRC, "UE %u: Path Switch Request Acknowledge without Path Switch Request, ignored\n", UE->rrc_ue_id);
+    return -1;
+  }
+  UE->path_switch_pending = false;
 
   /* Update security context */
   UE->nh_ncc = msg->nh_ncc;

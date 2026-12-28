@@ -221,6 +221,7 @@ typedef struct gNB_RRC_UE_s {
   uint8_t kgnb[32];
   uint8_t nh[32];
   int8_t  nh_ncc;
+  bool path_switch_pending; // Path Switch Request sent, not acknowledged
 
   /* Used integrity/ciphering algorithms */
   NR_CipheringAlgorithm_t            ciphering_algorithm;
