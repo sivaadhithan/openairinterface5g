@@ -175,7 +175,10 @@ void schedule_nr_mib(nr_cell_sched_t *cell, frame_t frameP, slot_t slotP, nfapi_
                                                            slotP,
                                                            get_beam_from_ssbidx(cell, i_ssb),
                                                            slots_per_frame);
-          AssertFatal(beam.idx >= 0, "Cannot allocate SSB %d in any available beam\n", i_ssb);
+          if (beam.idx < 0) {
+            LOG_E(NR_MAC, "%d.%d no free beam period, SSB %d not transmitted\n", frameP, slotP, i_ssb);
+            continue;
+          }
           const uint16_t alloc_beam_idx = get_allocated_beam(&cell->beam_info, frameP, slotP, slots_per_frame, beam.idx);
           const uint16_t fapi_beam = convert_to_fapi_beam(alloc_beam_idx, &cell->beam_info);
           schedule_ssb(frameP,
@@ -421,7 +424,10 @@ void schedule_nr_sib1(nr_cell_sched_t *cell,
       const int n_slots_frame = cell->frame_structure.numb_slots_frame;
       int beam_index = get_beam_from_ssbidx(cell, i);
       NR_beam_alloc_t beam = beam_allocation_procedure(&cell->beam_info, frameP, slotP, beam_index, n_slots_frame);
-      AssertFatal(beam.idx >= 0, "Cannot allocate SIB1 corresponding to SSB %d in any available beam\n", i);
+      if (beam.idx < 0) {
+        LOG_E(NR_MAC, "%d.%d no free beam period, SIB1 of SSB %d not transmitted\n", frameP, slotP, i);
+        continue;
+      }
       LOG_D(NR_MAC,"(%d.%d) SIB1 transmission: ssb_index %d\n", frameP, slotP, type0_PDCCH_CSS_config->ssb_index);
       NR_sched_pdcch_t sched_pdcch = set_pdcch_structure(cell,
                                                          &cell->sched_ctrlSIB1->search_space[i],
@@ -549,7 +555,10 @@ static void other_sib_sched_control(nr_cell_sched_t *cell,
     return;
   }
   NR_beam_alloc_t beam = beam_allocation_procedure(&cell->beam_info, frame, slot, beam_index, n_slots_frame);
-  AssertFatal(beam.idx >= 0, "Cannot allocate otherSIB corresponding for SSB index %d in any available beam\n", ssb_index);
+  if (beam.idx < 0) {
+    LOG_E(NR_MAC, "%d.%d no free beam period, other SIB of SSB %d not transmitted\n", frame, slot, ssb_index);
+    return;
+  }
   LOG_D(NR_MAC, "(%d.%d) otherSIB payload %d transmission for SSB index %d\n", frame, slot, payload_idx, ssb_index);
 
   NR_COMMON_channels_t *cc = &cell->common_channels;

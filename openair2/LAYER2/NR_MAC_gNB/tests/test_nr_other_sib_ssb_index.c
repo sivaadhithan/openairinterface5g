@@ -20,19 +20,8 @@
 #include "NR_SIB2.h"
 #include "openair1/SIMULATION/NR_PHY/nr_unitary_defs.h"
 
-// common search spaces as configured by the gNB (gnb_config.c), other SI in search space 3
-static void add_common_search_spaces(NR_ServingCellConfigCommon_t *scc)
-{
-  NR_PDCCH_ConfigCommon_t *pcc = scc->downlinkConfigCommon->initialDownlinkBWP->pdcch_ConfigCommon->choice.setup;
-  pcc->commonSearchSpaceList = calloc_or_fail(1, sizeof(*pcc->commonSearchSpaceList));
-  int candidates[NUM_PDCCH_AGG_LEVELS] = {[PDCCH_AGG_LEVEL4] = NR_SearchSpace__nrofCandidates__aggregationLevel4_n2};
-  for (int id = 1; id <= 3; id++)
-    asn1cSeqAdd(&pcc->commonSearchSpaceList->list, rrc_searchspace_config(true, id, 0, candidates));
-  asn1cCallocOne(pcc->searchSpaceSIB1, 0);
-  asn1cCallocOne(pcc->ra_SearchSpace, 1);
-  asn1cCallocOne(pcc->pagingSearchSpace, 2);
-  asn1cCallocOne(pcc->searchSpaceOtherSystemInformation, 3);
-}
+// in test_nr_mac_gnb_common.c
+void add_common_search_spaces(NR_ServingCellConfigCommon_t *scc);
 
 static f1ap_sib_msg_t encode_sib2(void)
 {

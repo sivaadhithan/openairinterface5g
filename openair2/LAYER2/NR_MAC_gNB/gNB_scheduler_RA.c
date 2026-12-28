@@ -376,6 +376,18 @@ static void fill_vrb(const frame_t frame,
   }
 }
 
+static bool allocate_prach_beam(nr_cell_sched_t *cell, frame_t frame, slot_t slot, int beam_index, NR_beam_alloc_t *beam)
+{
+  // multi-beam allocation structure
+  NR_beam_alloc_t b = beam_allocation_procedure(&cell->beam_info, frame, slot, beam_index, cell->frame_structure.numb_slots_frame);
+  if (b.idx < 0) {
+    LOG_E(NR_MAC, "%d.%d no free beam period for beam %d, PRACH not received\n", frame, slot, beam_index);
+    return false;
+  }
+  *beam = b;
+  return true;
+}
+
 void schedule_nr_prach(gNB_MAC_INST *gNB, nr_cell_sched_t *cell, frame_t frameP, slot_t slotP)
 {
   NR_COMMON_channels_t *cc = &cell->common_channels;
@@ -449,23 +461,24 @@ void schedule_nr_prach(gNB_MAC_INST *gNB, nr_cell_sched_t *cell, frame_t frameP,
 
           num_td_occ++;
           int beam_index = 0;
+          bool beam_ok = true;
           if(num_ssb_per_RO <= 1) {
             // ordered ssb number
             int n_ssb = (int) (prach_occasion_id / (int)(1 / num_ssb_per_RO)) % cc->num_active_ssb;
             // fapi beam index
             beam_index = get_beam_from_ssbidx(cell, cc->ssb_index[n_ssb]);
-            // multi-beam allocation structure
-            beam = beam_allocation_procedure(&cell->beam_info, frameP, slotP, beam_index, slots_frame);
-            AssertFatal(beam.idx >= 0, "Cannot allocate PRACH corresponding to %d SSB transmitted in any available beam\n", n_ssb + 1);
+            beam_ok = allocate_prach_beam(cell, frameP, slotP, beam_index, &beam);
           } else {
             int first_ssb_index = (prach_occasion_id * (int)num_ssb_per_RO) % cc->num_active_ssb;
-            for(int j = first_ssb_index; j < first_ssb_index + num_ssb_per_RO; j++) {
+            for (int j = first_ssb_index; j < first_ssb_index + num_ssb_per_RO && beam_ok; j++) {
               // fapi beam index
               beam_index = get_beam_from_ssbidx(cell, cc->ssb_index[j]);
-              // multi-beam allocation structure
-              beam = beam_allocation_procedure(&cell->beam_info, frameP, slotP, beam_index, slots_frame);
-              AssertFatal(beam.idx >= 0, "Cannot allocate PRACH corresponding to SSB %d in any available beam\n", j);
+              beam_ok = allocate_prach_beam(cell, frameP, slotP, beam_index, &beam);
             }
+          }
+          if (!beam_ok) {
+            num_td_occ--; // keep the occasions before this one
+            break;
           }
           if(num_td_occ == 1) {
             // filling the prach fapi structure

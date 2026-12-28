@@ -13,6 +13,8 @@
 #include "e1ap_messages_types.h"
 #include "executables/softmodem-common.h"
 #include "PHY/defs_common.h"
+#include "common/utils/oai_asn1.h"
+#include "LAYER2/NR_MAC_gNB/nr_radio_config.h"
 
 RAN_CONTEXT_t RC;
 int64_t uplink_frequency_offset[MAX_NUM_CCs][4];
@@ -42,4 +44,18 @@ void nr_mac_gnb_test_init(void)
   get_softmodem_params()->phy_test = 0;
   get_softmodem_params()->do_ra = 0;
   get_softmodem_params()->nsa = 0;
+}
+
+// common search spaces as configured by the gNB (gnb_config.c), other SI in search space 3
+void add_common_search_spaces(NR_ServingCellConfigCommon_t *scc)
+{
+  NR_PDCCH_ConfigCommon_t *pcc = scc->downlinkConfigCommon->initialDownlinkBWP->pdcch_ConfigCommon->choice.setup;
+  pcc->commonSearchSpaceList = calloc_or_fail(1, sizeof(*pcc->commonSearchSpaceList));
+  int candidates[NUM_PDCCH_AGG_LEVELS] = {[PDCCH_AGG_LEVEL4] = NR_SearchSpace__nrofCandidates__aggregationLevel4_n2};
+  for (int id = 1; id <= 3; id++)
+    asn1cSeqAdd(&pcc->commonSearchSpaceList->list, rrc_searchspace_config(true, id, 0, candidates));
+  asn1cCallocOne(pcc->searchSpaceSIB1, 0);
+  asn1cCallocOne(pcc->ra_SearchSpace, 1);
+  asn1cCallocOne(pcc->pagingSearchSpace, 2);
+  asn1cCallocOne(pcc->searchSpaceOtherSystemInformation, 3);
 }
