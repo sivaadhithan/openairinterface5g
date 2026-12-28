@@ -1102,7 +1102,7 @@ static void nr_generate_Msg3_retransmission(nr_cell_sched_t *cell,
 
   // generation of DCI 0_0 to schedule msg3 retransmission
   nfapi_nr_dl_tti_pdcch_pdu_rel15_t *pdcch_pdu_rel15 = cell->pdcch_pdu_idx[coresetid];
-  if (!pdcch_pdu_rel15) {
+  if (nr_need_new_pdcch_pdu(pdcch_pdu_rel15)) {
     nfapi_nr_ul_dci_request_pdus_t *ul_dci_request_pdu = &ul_dci_req->ul_dci_pdu_list[ul_dci_req->numPdus];
     memset(ul_dci_request_pdu, 0, sizeof(nfapi_nr_ul_dci_request_pdus_t));
     ul_dci_request_pdu->PDUType = NFAPI_NR_DL_TTI_PDCCH_PDU_TYPE;
@@ -1624,7 +1624,7 @@ static void prepare_dl_pdus(nr_cell_sched_t *cell,
   NR_ControlResourceSet_t *coreset = sched_ctrl->coreset;
   const int coresetid = coreset->controlResourceSetId;
   nfapi_nr_dl_tti_pdcch_pdu_rel15_t *pdcch_pdu_rel15 = cell->pdcch_pdu_idx[coresetid];
-  if (!pdcch_pdu_rel15) {
+  if (nr_need_new_pdcch_pdu(pdcch_pdu_rel15)) {
     nfapi_nr_dl_tti_request_pdu_t *dl_tti_pdcch_pdu = &dl_req->dl_tti_pdu_list[dl_req->nPDUs];
     memset(dl_tti_pdcch_pdu, 0, sizeof(nfapi_nr_dl_tti_request_pdu_t));
     dl_tti_pdcch_pdu->PDUType = NFAPI_NR_DL_TTI_PDCCH_PDU_TYPE;
@@ -1848,7 +1848,7 @@ static bool nr_generate_Msg2(gNB_MAC_INST *nr_mac,
 
   // Checking if the DCI allocation is feasible in current subframe
   nfapi_nr_dl_tti_request_body_t *dl_req = &DL_req->dl_tti_request_body;
-  if (dl_req->nPDUs > NFAPI_NR_MAX_DL_TTI_PDUS - 2) {
+  if (nr_get_pdsch_room(dl_req, TX_req) <= 0) {
     LOG_W(NR_MAC, "UE %04x: %d.%d FAPI DL structure is full\n", UE->rnti, frameP, slotP);
     reset_beam_status(&cell->beam_info, ra->Msg3_frame, ra->Msg3_slot, UE->UE_beam_index, n_slots_frame, ra->Msg3_beam.new_beam);
     reset_beam_status(&cell->beam_info, frameP, slotP, UE->UE_beam_index, n_slots_frame, beam.new_beam);
@@ -2098,7 +2098,7 @@ static void nr_generate_Msg4_MsgB(gNB_MAC_INST *nr_mac,
 
     // Checking if the DCI allocation is feasible in current subframe
     nfapi_nr_dl_tti_request_body_t *dl_req = &DL_req->dl_tti_request_body;
-    if (dl_req->nPDUs > NFAPI_NR_MAX_DL_TTI_PDUS - 2) {
+    if (nr_get_pdsch_room(dl_req, TX_req) <= 0) {
       LOG_I(NR_MAC, "UE %04x: %d.%d FAPI DL structure is full\n", UE->rnti, frameP, slotP);
       reset_beam_status(&cell->beam_info, frameP, slotP, UE->UE_beam_index, n_slots_frame, beam.new_beam);
       return;

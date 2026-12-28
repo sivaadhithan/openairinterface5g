@@ -698,8 +698,15 @@ bool nr_dl_validate_cce_pucch(const nr_dl_sched_params_t *params, nr_dl_candidat
 // have already been set. Returns false if validation fails (UE should be skipped).
 bool commit_alloc(const nr_dl_sched_params_t *params, nr_dl_candidate_t *cand)
 {
+  if (*params->pdsch_room <= 0) {
+    LOG_D(NR_MAC, "[UE %04x][%4d.%2d] FAPI messages full\n", cand->UE->rnti, params->frame, params->slot);
+    return false;
+  }
+
   if (!nr_dl_validate_cce_pucch(params, cand))
     return false;
+
+  (*params->pdsch_room)--;
 
   int beam = cand->alloc_beam_idx;
 
@@ -781,6 +788,9 @@ static void nr_dl_schedule(gNB_MAC_INST *mac,
   if (!by_beam)
     qsort(candidates, n, sizeof(*candidates), compare_beam_idx);
 
+  // max_num_ue is per beam, the size of the FAPI messages is for all the beams
+  int pdsch_room = nr_get_pdsch_room(pp_pdsch->dl_req, pp_pdsch->TX_req);
+
   nr_dl_sched_params_t params = {
       .mac = mac,
       .cell = cell,
@@ -789,6 +799,7 @@ static void nr_dl_schedule(gNB_MAC_INST *mac,
       .slot = slot,
       .num_beams = num_beams,
       .max_num_ue = max_num_ue,
+      .pdsch_room = &pdsch_room,
   };
   for (int b = 0; b < num_beams; b++) {
     params.vrb_map[b] = cell->common_channels.vrb_map[b];
@@ -1368,7 +1379,7 @@ void post_process_dlsch(gNB_MAC_INST *nr_mac,
   /* look up the PDCCH PDU for this CC, BWP, and CORESET. If it does not exist, create it */
   nfapi_nr_dl_tti_pdcch_pdu_rel15_t *pdcch_pdu = cell->pdcch_pdu_idx[coresetid];
 
-  if (!pdcch_pdu) {
+  if (nr_need_new_pdcch_pdu(pdcch_pdu)) {
     LOG_D(NR_MAC, "creating pdcch pdu, pdcch_pdu = NULL. \n");
     nfapi_nr_dl_tti_request_pdu_t *dl_tti_pdcch_pdu = &pdsch->dl_req->dl_tti_pdu_list[pdsch->dl_req->nPDUs];
     memset(dl_tti_pdcch_pdu, 0, sizeof(nfapi_nr_dl_tti_request_pdu_t));

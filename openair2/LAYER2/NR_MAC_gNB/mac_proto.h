@@ -442,6 +442,9 @@ const NR_tda_info_t *get_best_ul_tda(const nr_cell_sched_t *cell,
                                      int *rb_start,
                                      int *rb_len);
 
+int nr_get_pdsch_room(const nfapi_nr_dl_tti_request_body_t *dl_req, const nfapi_nr_tx_data_request_t *tx_req);
+bool nr_need_new_pdcch_pdu(const nfapi_nr_dl_tti_pdcch_pdu_rel15_t *pdcch_pdu);
+
 int get_cce_index(const nr_cell_sched_t *cell,
                   const int slot,
                   const rnti_t rnti,

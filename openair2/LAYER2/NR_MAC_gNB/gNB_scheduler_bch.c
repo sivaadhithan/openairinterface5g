@@ -421,6 +421,10 @@ void schedule_nr_sib1(nr_cell_sched_t *cell,
                   "Trying to schedule SIB1 for SSB %d in slot %d which is not DL. Check searchSpaceZero configuration.\n",
                   type0_PDCCH_CSS_config->ssb_index,
                   slotP);
+      if (nr_get_pdsch_room(&DL_req->dl_tti_request_body, TX_req) <= 0) {
+        LOG_E(NR_MAC, "%d.%d FAPI messages full, SIB1 of SSB %d not transmitted\n", frameP, slotP, i);
+        return;
+      }
       const int n_slots_frame = cell->frame_structure.numb_slots_frame;
       int beam_index = get_beam_from_ssbidx(cell, i);
       NR_beam_alloc_t beam = beam_allocation_procedure(&cell->beam_info, frameP, slotP, beam_index, n_slots_frame);
@@ -552,6 +556,10 @@ static void other_sib_sched_control(nr_cell_sched_t *cell,
   int beam_index = get_beam_from_ssbidx(cell, ssb_index);
   NR_Type0_PDCCH_CSS_config_t *type0_PDCCH_CSS_config = &cell->type0_PDCCH_CSS_config[ssb_index];
   if (type0_PDCCH_CSS_config->num_rbs == 0) {
+    return;
+  }
+  if (nr_get_pdsch_room(&DL_req->dl_tti_request_body, TX_req) <= 0) {
+    LOG_E(NR_MAC, "%d.%d FAPI messages full, other SIB of SSB %d not transmitted\n", frame, slot, ssb_index);
     return;
   }
   NR_beam_alloc_t beam = beam_allocation_procedure(&cell->beam_info, frame, slot, beam_index, n_slots_frame);

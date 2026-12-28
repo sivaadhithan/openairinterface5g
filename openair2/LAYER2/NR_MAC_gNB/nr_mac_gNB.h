@@ -1076,6 +1076,7 @@ struct nr_dl_sched_params {
   int max_num_ue; ///< max UEs to schedule
   uint16_t *vrb_map[MAX_NUM_BEAM_PERIODS]; ///< per-beam VRB maps [275], mutable
   int n_rb_avail[MAX_NUM_BEAM_PERIODS]; ///< available RBs per beam
+  int *pdsch_room; ///< PDSCHs that still fit in the FAPI messages, for all the beams, updated by commit_alloc()
 };
 
 /// Per-UE scheduling candidate — read-only inputs for the policy function.

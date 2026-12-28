@@ -523,6 +523,12 @@ void schedule_nr_pcch(gNB_MAC_INST *mac,
   int ssb_for_paging = 0;
   if (cc->num_active_ssb > 0)
     ssb_for_paging = cc->ssb_index[0];
+  if (nr_get_pdsch_room(&DL_req->dl_tti_request_body, TX_req) <= 0) {
+    LOG_W(NR_MAC, "%4d.%2d FAPI messages full, paging re-enqueued\n", frameP, slotP);
+    nr_mac_pcch_queue_reenqueue(&cc->pcch_queue, mac->Mod_id, pcch_batch, batch_count);
+    free_byte_array(pcch_sdu);
+    return;
+  }
   int beam_index = get_beam_from_ssbidx(cell, ssb_for_paging);
   const int n_slots_frame = cell->frame_structure.numb_slots_frame;
   NR_beam_alloc_t beam = beam_allocation_procedure(&cell->beam_info, frameP, slotP, beam_index, n_slots_frame);

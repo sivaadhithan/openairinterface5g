@@ -2811,7 +2811,7 @@ void post_process_ulsch(gNB_MAC_INST *nr_mac,
   NR_ControlResourceSet_t *coreset = sched_ctrl->coreset;
   const int coresetid = coreset->controlResourceSetId;
   nfapi_nr_dl_tti_pdcch_pdu_rel15_t *pdcch_pdu = pusch->pdcch_pdu_coreset[coresetid];
-  if (!pdcch_pdu) {
+  if (nr_need_new_pdcch_pdu(pdcch_pdu)) {
     nfapi_nr_ul_dci_request_pdus_t *ul_dci_request_pdu = &pusch->ul_dci_req->ul_dci_pdu_list[pusch->ul_dci_req->numPdus];
     memset(ul_dci_request_pdu, 0, sizeof(nfapi_nr_ul_dci_request_pdus_t));
     ul_dci_request_pdu->PDUType = NFAPI_NR_DL_TTI_PDCCH_PDU_TYPE;

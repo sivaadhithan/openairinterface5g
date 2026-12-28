@@ -982,6 +982,19 @@ void olla_set_snr(const NR_bler_options_t *o, int snrx10, olla_stats_t *s, bool 
   }
 }
 
+/* number of PDSCHs that still fit in the FAPI messages of the slot, each one with a PDCCH PDU at worst */
+int nr_get_pdsch_room(const nfapi_nr_dl_tti_request_body_t *dl_req, const nfapi_nr_tx_data_request_t *tx_req)
+{
+  return min((NFAPI_NR_MAX_DL_TTI_PDUS - dl_req->nPDUs) / 2, NFAPI_NR_MAX_TX_REQUEST_PDUS - tx_req->Number_of_PDUs);
+}
+
+/* the DCIs of a CORESET share a PDCCH PDU. With several beams, they can be more than it can hold: the next ones go
+ * in another PDU for the same CORESET */
+bool nr_need_new_pdcch_pdu(const nfapi_nr_dl_tti_pdcch_pdu_rel15_t *pdcch_pdu)
+{
+  return !pdcch_pdu || pdcch_pdu->numDlDci == MAX_DCI_CORESET;
+}
+
 nfapi_nr_dl_dci_pdu_t *prepare_dci_pdu(nfapi_nr_dl_tti_pdcch_pdu_rel15_t *pdcch_pdu,
                                        const NR_ServingCellConfigCommon_t *scc,
                                        const NR_SearchSpace_t *ss,

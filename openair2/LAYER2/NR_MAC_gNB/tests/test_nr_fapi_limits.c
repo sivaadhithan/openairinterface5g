@@ -68,6 +68,33 @@ int test_ssb_without_beam(void)
   return num_ssb;
 }
 
+int test_sib1_tx_req_full(void)
+{
+  nr_cell_sched_t *cell = create_cell(0x1, 1, false);
+  const plmn_id_t plmn = {.mcc = 1, .mnc = 1, .mnc_digit_length = 2};
+  nr_mac_configure_sib1(cell, &plmn, 12345678, 1);
+
+  NR_Sched_Rsp_t *rsp = calloc_or_fail(1, sizeof(*rsp));
+  int num_sib1[2] = {0};
+  for (int full = 0; full < 2; full++) {
+    for (int slot = 0; slot < 4 * cell->frame_structure.numb_slots_frame; slot++) {
+      const int f = slot / cell->frame_structure.numb_slots_frame;
+      const int s = slot % cell->frame_structure.numb_slots_frame;
+      reset_sched_response(rsp, f, s, 0, 0);
+      clear_nr_nfapi_information(cell, f, s);
+      const int used = full ? NFAPI_NR_MAX_TX_REQUEST_PDUS : 0;
+      rsp->TX_req.Number_of_PDUs = used;
+      memset(cell->common_channels.vrb_map[0], 0, sizeof(uint16_t) * MAX_BWP_SIZE);
+      schedule_nr_mib(cell, f, s, &rsp->DL_req);
+      schedule_nr_sib1(cell, f, s, &rsp->DL_req, &rsp->TX_req);
+      num_sib1[full] += rsp->TX_req.Number_of_PDUs - used;
+    }
+  }
+  free(rsp);
+  AssertFatal(num_sib1[0] > 0, "no SIB1 even with room for it\n");
+  return num_sib1[1];
+}
+
 // number of PRACH PDUs in 16 frames, when the only beam of each slot is taken by another direction or not
 static int count_prach(nr_cell_sched_t *cell, bool taken)
 {
@@ -93,4 +120,55 @@ int test_prach_without_beam(void)
   nr_cell_sched_t *cell = create_cell(0x1, 1, false);
   AssertFatal(count_prach(cell, false) > 0, "no PRACH even with a free beam\n");
   return count_prach(cell, true);
+}
+
+/* num_ue UEs over 4 beams, all with UL and DL to schedule in the same slot */
+int test_dci_per_coreset(int num_ue, int *num_ul_dci, int *num_dl_dci, int *num_tx_req)
+{
+  const int num_beams = 4;
+  nr_cell_sched_t *cell = create_cell(0xf, num_beams, true);
+  gNB_MAC_INST *mac = RC.nrmac[0];
+  NR_ServingCellConfigCommon_t *scc = cell->common_channels.ServingCellConfigCommon;
+  NR_UE_NR_Capability_t *cap = calloc_or_fail(1, sizeof(*cap));
+  prepare_sim_uecap(cap, scc, 1, 106, 0, 0);
+  const NR_feature_set_ids_t fs_ids = {.dl_feature_set_percc_id = 1, .ul_feature_set_percc_id = 1};
+
+  for (int i = 0; i < num_ue; i++) {
+    const rnti_t rnti = 0x1000 + i;
+    const int beam = i % num_beams;
+    NR_CellGroupConfig_t *cg = get_default_secondaryCellGroup(scc, cap, &fs_ids, 0, 1, &cell->radio_config, cell, i, beam);
+    cg->spCellConfig->reconfigurationWithSync = get_reconfiguration_with_sync(rnti, i, cell, 0);
+    if (!nr_mac_add_test_ue(mac, cell, rnti, cg))
+      return -1;
+    NR_UE_info_t *UE = find_connected_nr_ue(&mac->UE_info, rnti);
+    UE->UE_beam_index = beam;
+    UE->UE_sched_ctrl.sr_cnt = 1;
+    UE->UE_sched_ctrl.ta_apply = true;
+  }
+  get_softmodem_params()->phy_test = 0;
+  cell->min_grant_prb = 5;
+  cell->dl_bler.harq_round_max = 4;
+  cell->ul_bler.harq_round_max = 4;
+
+  NR_Sched_Rsp_t *rsp = calloc_or_fail(1, sizeof(*rsp));
+  const nr_sched_slot_ctx_t slot_ctx = nr_mac_get_slot_ctx(cell);
+  NR_SCHED_LOCK(&mac->sched_lock);
+  const int slot = 1; // neither SSB nor SIB1
+  reset_sched_response(rsp, 0, slot, 0, 0);
+  clear_nr_nfapi_information(cell, 0, slot);
+  for (int b = 0; b < num_beams; b++)
+    memset(cell->common_channels.vrb_map[b], 0, sizeof(uint16_t) * MAX_BWP_SIZE);
+  nr_schedule_ulsch(mac, cell, 0, slot, &rsp->UL_dci_req);
+  nr_schedule_ue_spec(mac, cell, &slot_ctx, 0, slot, &rsp->DL_req, &rsp->TX_req);
+  NR_SCHED_UNLOCK(&mac->sched_lock);
+
+  for (int i = 0; i < rsp->UL_dci_req.numPdus; i++)
+    *num_ul_dci += rsp->UL_dci_req.ul_dci_pdu_list[i].pdcch_pdu.pdcch_pdu_rel15.numDlDci;
+  const nfapi_nr_dl_tti_request_body_t *dl = &rsp->DL_req.dl_tti_request_body;
+  for (int i = 0; i < dl->nPDUs; i++)
+    if (dl->dl_tti_pdu_list[i].PDUType == NFAPI_NR_DL_TTI_PDCCH_PDU_TYPE)
+      *num_dl_dci += dl->dl_tti_pdu_list[i].pdcch_pdu.pdcch_pdu_rel15.numDlDci;
+  *num_tx_req = rsp->TX_req.Number_of_PDUs;
+  free(rsp);
+  return 0;
 }
