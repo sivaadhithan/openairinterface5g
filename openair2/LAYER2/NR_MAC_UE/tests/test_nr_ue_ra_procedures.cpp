@@ -336,6 +336,37 @@ TEST(test_init_ra, ra_response_window)
   EXPECT_EQ(window(), 320);
 }
 
+// TS 38.321 6.2.3a: the successRAR has an absolute timing advance of 12 bits, as the RAR
+TEST(test_msgb, success_rar_timing_advance)
+{
+  NR_UE_MAC_INST_t mac = {};
+  RA_config_t *ra = &mac.ra;
+  mac.frame_structure.numb_slots_frame = 20;
+  mac.numerology = 1;
+  mac.state = UE_PERFORMING_RA;
+  ra->RA_active = true;
+  ra->ra_type = RA_2_STEP;
+  ra->ra_state = nrRA_WAIT_MSGB;
+  for (int i = 0; i < 6; i++)
+    ra->cont_res_id[i] = i + 1;
+
+  // BI subheader, successRAR subheader, successRAR: identity, HARQ and PUCCH fields, TA 0x123, C-RNTI 0x4567
+  uint8_t pdu[] = {0x80, 0x20, 1, 2, 3, 4, 5, 6, 0x08, 0x01, 0x23, 0x45, 0x67};
+  fapi_nr_rx_indication_t rx_ind = {};
+  rx_ind.number_pdus = 1;
+  rx_ind.rx_indication_body[0].pdu_type = FAPI_NR_RX_PDU_TYPE_DLSCH;
+  rx_ind.rx_indication_body[0].pdsch_pdu.ack_nack = 1;
+  rx_ind.rx_indication_body[0].pdsch_pdu.pdu_length = sizeof(pdu);
+  rx_ind.rx_indication_body[0].pdsch_pdu.pdu = pdu;
+  nr_downlink_indication_t dl_info = {};
+  dl_info.rx_ind = &rx_ind;
+  nr_ue_send_sdu(&mac, &dl_info, 0);
+
+  EXPECT_EQ(mac.crnti, 0x4567);
+  EXPECT_EQ(mac.ul_time_alignment.ta_command, 0x123);
+  EXPECT_EQ(mac.ul_time_alignment.ta_apply, rar_ta);
+}
+
 int main(int argc, char **argv)
 {
   logInit();

@@ -603,16 +603,15 @@ void schedule_nr_prach(gNB_MAC_INST *gNB, nr_cell_sched_t *cell, frame_t frameP,
   }
 }
 
-int nr_fill_successrar(const NR_UE_sched_ctrl_t *ue_sched_ctl,
-                       rnti_t crnti,
-                       const unsigned char *ue_cont_res_id,
-                       uint8_t resource_indicator,
-                       uint8_t timing_indicator,
-                       unsigned char *mac_pdu,
-                       int mac_pdu_length)
+static int nr_fill_successrar(int timing_advance_cmd,
+                              rnti_t crnti,
+                              const unsigned char *ue_cont_res_id,
+                              uint8_t resource_indicator,
+                              uint8_t timing_indicator,
+                              unsigned char *mac_pdu,
+                              int mac_pdu_length)
 {
   LOG_D(NR_MAC, "mac_pdu_length = %d\n", mac_pdu_length);
-  int timing_advance_cmd = ue_sched_ctl->ta_update;
   // TS 38.321 - Figure 6.1.5a-1: BI MAC subheader
   NR_RA_HEADER_BI_MSGB *bi = (NR_RA_HEADER_BI_MSGB *)&mac_pdu[mac_pdu_length];
   mac_pdu_length += sizeof(NR_RA_HEADER_BI_MSGB);
@@ -2189,13 +2188,16 @@ static void nr_generate_Msg4_MsgB(gNB_MAC_INST *nr_mac,
         // UE Contention Resolution Identity MAC CE
         mac_pdu_length = nr_write_ce_dlsch_pdu(nr_mac, sched_ctrl, buf, 255, ra->cont_res_id);
       } else if (ra->ra_type == RA_2_STEP) {
-        mac_pdu_length = nr_fill_successrar(sched_ctrl,
+        // TS 38.321 6.2.3a: an absolute timing advance, as in the RAR: the one of the preamble
+        mac_pdu_length = nr_fill_successrar(ra->timing_offset,
                                             UE->rnti,
                                             ra->cont_res_id,
                                             pucch->resource_indicator,
                                             pucch->timing_indicator,
                                             buf,
                                             mac_pdu_length);
+        // the relative one measured on the MsgA PUSCH, sent without timing advance, is now obsolete
+        sched_ctrl->ta_update = 31;
       } else {
         AssertFatal(false, "RA type %d not implemented!\n", ra->ra_type);
       }

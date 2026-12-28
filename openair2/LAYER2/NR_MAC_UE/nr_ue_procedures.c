@@ -4340,9 +4340,8 @@ static int nr_ue_validate_successrar(uint8_t *pduP, int32_t pdu_len, NR_UE_MAC_I
   if (ra->ra_state != nrRA_SUCCEEDED)
     return pdu_len;
 
-  const int ta = ((NR_MAC_CE_TA *)pduP)[1].TA_COMMAND;
-
-  set_time_alignment(mac, ta, adjustment_ta, frameP, slot);
+  // TS 38.321 6.2.3a: absolute timing advance, as in the RAR
+  set_time_alignment(mac, ra->timing_advance_command, rar_ta, frameP, slot);
   return n;
 }
 
