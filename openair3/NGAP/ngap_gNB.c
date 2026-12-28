@@ -142,6 +142,7 @@ static void ngap_gNB_register_amf(ngap_gNB_instance_t *instance_p,
   ngap_amf_data_p->cnx_id                = ngap_gNB_fetch_add_global_cnx_id();
   sctp_new_association_req_p->ulp_cnx_id = ngap_amf_data_p->cnx_id;
   ngap_amf_data_p->assoc_id          = -1;
+  ngap_amf_data_p->t_reconnect = -1;
   ngap_amf_data_p->broadcast_plmn_num = broadcast_plmn_num;
   memcpy(&ngap_amf_data_p->amf_ng_ip,
         amf_ip_address,
@@ -623,7 +624,8 @@ void *ngap_gNB_process_itti_msg(void *notUsed)
       case TIMER_HAS_EXPIRED: {
         timer_has_expired_t *th = &received_msg->ittiMsg.timer_has_expired;
         ngap_gNB_amf_data_t *amf_desc_p = (ngap_gNB_amf_data_t *)th->arg;
-        if (amf_desc_p) {
+        // the expiry may have been queued before the NG Setup Response
+        if (amf_desc_p && amf_desc_p->state != NGAP_GNB_STATE_CONNECTED) {
           ngap_gNB_redial_amf(amf_desc_p);
         }
         break;

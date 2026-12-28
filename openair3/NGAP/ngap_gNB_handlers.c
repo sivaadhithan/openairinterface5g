@@ -105,7 +105,8 @@ void ngap_handle_ng_setup_message(ngap_gNB_amf_data_t *amf_desc_p, int sctp_shut
       }
     }
   } else {
-    if (amf_desc_p->t_reconnect != -1 && amf_desc_p->ngap_gNB_instance->ngap_amf_associated_nb > 0) {
+    /* an AMF that is not back yet is still called periodically, whatever the state of the other AMFs */
+    if (amf_desc_p->t_reconnect != -1 && amf_desc_p->state == NGAP_GNB_STATE_CONNECTED) {
       timer_remove(amf_desc_p->t_reconnect);
       amf_desc_p->t_reconnect = -1;
     }
