@@ -599,8 +599,9 @@ static int handle_sync_req_from_mac(PHY_VARS_NR_UE *UE, Actor_t *dl_actors, Acto
     // Apply Doppler based on NTN-Config for target cell
     if (UE->nrUE_config.ntn_config.is_targetcell)
       apply_ntn_timing_advance_and_doppler(UE, fp, -1);
-    // Apply NTN DL Doppler as initial FO
-    UE->initial_fo = UE->dl_Doppler_shift;
+    // Apply NTN DL Doppler as initial FO. It is unknown until SIB19 is received: --initial-fo still applies
+    const bool ntn_known = UE->nrUE_config.ntn_config.cell_specific_k_offset != 0;
+    UE->initial_fo = ntn_known ? UE->dl_Doppler_shift : get_nrUE_params()->initial_fo;
 
     clean_UE_harq(UE);
     UE->is_synchronized = 0;
