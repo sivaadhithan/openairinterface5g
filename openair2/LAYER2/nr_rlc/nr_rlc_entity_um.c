@@ -22,7 +22,7 @@ static int compute_pdu_header_size(nr_rlc_entity_um_t *entity,
   int header_size = 1;
 
   /* if SN to be included then one more byte if SN field length is 12 */
-  if (!(sdu->is_first && sdu->is_last) && entity->sn_field_length == 12)
+  if (!(sdu->is_first && sdu->is_last) && entity->tx_sn.length == 12)
     header_size++;
   /* two more bytes for SO if SDU segment is not the first */
   if (!sdu->is_first) header_size += 2;
@@ -36,9 +36,9 @@ static int compute_pdu_header_size(nr_rlc_entity_um_t *entity,
 static int modulus_rx(nr_rlc_entity_um_t *entity, int a)
 {
   /* as per 38.322 7.1, modulus base is rx_next_highest - window_size */
-  int r = a - (entity->rx_next_highest - entity->window_size);
-  if (r < 0) r += entity->sn_modulus;
-  return r % entity->sn_modulus;
+  int r = a - (entity->rx_next_highest - entity->rx_sn.window_size);
+  if (r < 0) r += entity->rx_sn.modulus;
+  return r % entity->rx_sn.modulus;
 }
 
 static int sn_compare_rx(void *_entity, int a, int b)
@@ -188,14 +188,14 @@ static void reception_actions(nr_rlc_entity_um_t *entity, nr_rlc_pdu_t *pdu)
     if (x == entity->rx_next_reassembly) {
       int rx_next_reassembly = entity->rx_next_reassembly;
       while (sdu_delivered(entity, rx_next_reassembly))
-        rx_next_reassembly = (rx_next_reassembly + 1) % entity->sn_modulus;
+        rx_next_reassembly = (rx_next_reassembly + 1) % entity->rx_sn.modulus;
       entity->rx_next_reassembly = rx_next_reassembly;
     }
   } else {
     /* SDU not full */
     /* test if x is not in reassembly window, that is x >= rx_next_highest */
     if (sn_compare_rx(entity, x, entity->rx_next_highest) >= 0) {
-      entity->rx_next_highest = (x + 1) % entity->sn_modulus;
+      entity->rx_next_highest = (x + 1) % entity->rx_sn.modulus;
 
       /* discard PDUs not in reassembly window */
       while (entity->rx_list != NULL &&
@@ -223,10 +223,10 @@ static void reception_actions(nr_rlc_entity_um_t *entity, nr_rlc_pdu_t *pdu)
         /* set rx_next_reassembly to first SN >= rx_next_highest - window_size
          * not delivered yet
          */
-        rx_next_reassembly = (entity->rx_next_highest - entity->window_size
-                                 + entity->sn_modulus) % entity->sn_modulus;
+        rx_next_reassembly = (entity->rx_next_highest - entity->rx_sn.window_size
+                                 + entity->rx_sn.modulus) % entity->rx_sn.modulus;
         while (sdu_delivered(entity, rx_next_reassembly))
-          rx_next_reassembly = (rx_next_reassembly + 1) % entity->sn_modulus;
+          rx_next_reassembly = (rx_next_reassembly + 1) % entity->rx_sn.modulus;
         entity->rx_next_reassembly = rx_next_reassembly;
       }
     }
@@ -245,7 +245,7 @@ static void reception_actions(nr_rlc_entity_um_t *entity, nr_rlc_pdu_t *pdu)
          * for rx_next_reassembly
          */
        (entity->rx_next_highest == (entity->rx_next_reassembly + 1) %
-           entity->sn_modulus &&
+           entity->rx_sn.modulus &&
         !sdu_has_missing_bytes(entity, entity->rx_next_reassembly)))
       entity->t_reassembly_start = 0;
   }
@@ -253,9 +253,9 @@ static void reception_actions(nr_rlc_entity_um_t *entity, nr_rlc_pdu_t *pdu)
   if (entity->t_reassembly_start == 0) {
     if (sn_compare_rx(entity, entity->rx_next_highest,
                       (entity->rx_next_reassembly + 1)
-                          % entity->sn_modulus) > 0 ||
+                          % entity->rx_sn.modulus) > 0 ||
         (entity->rx_next_highest == (entity->rx_next_reassembly + 1)
-                                        % entity->sn_modulus &&
+                                        % entity->rx_sn.modulus &&
          sdu_has_missing_bytes(entity, entity->rx_next_reassembly))) {
       entity->t_reassembly_start = entity->t_current;
       entity->rx_timer_trigger = entity->rx_next_highest;
@@ -279,6 +279,11 @@ void nr_rlc_entity_um_recv_pdu(nr_rlc_entity_t *_entity,
 
   entity->common.stats.rxpdu_pkts++;
   entity->common.stats.rxpdu_bytes += size;
+
+  if (entity->rx_sn.length == 0) {
+    LOG_E(RLC, "PDU for a UM entity that only transmits, dropping it\n");
+    goto discard;
+  }
 
   nr_rlc_pdu_decoder_init(&decoder, buffer, size);
 
@@ -305,11 +310,11 @@ void nr_rlc_entity_um_recv_pdu(nr_rlc_entity_t *_entity,
     return;
   }
 
-  if (entity->sn_field_length == 12) {
+  if (entity->rx_sn.length == 12) {
     nr_rlc_pdu_decoder_get_bits(&decoder, 2); R(decoder);
   }
 
-  sn = nr_rlc_pdu_decoder_get_bits(&decoder, entity->sn_field_length);
+  sn = nr_rlc_pdu_decoder_get_bits(&decoder, entity->rx_sn.length);
   R(decoder);
 
   if (!is_first) {
@@ -389,10 +394,10 @@ static int serialize_sdu(nr_rlc_entity_um_t *entity,
   if (sdu->is_first == 1 && sdu->is_last == 1) {
     nr_rlc_pdu_encoder_put_bits(&encoder, 0, 6);                       /* R */
   } else {
-    if (entity->sn_field_length == 12)
+    if (entity->tx_sn.length == 12)
       nr_rlc_pdu_encoder_put_bits(&encoder, 0, 2);                     /* R */
     nr_rlc_pdu_encoder_put_bits(&encoder, sdu->sdu->sn,
-                                entity->sn_field_length);             /* SN */
+                                entity->tx_sn.length);             /* SN */
   }
 
   if (!sdu->is_first)
@@ -513,7 +518,7 @@ static int generate_tx_pdu(nr_rlc_entity_um_t *entity, char *buffer, int size)
 
   /* update tx_next if the SDU is an SDU segment and is the last */
   if (!sdu->is_first && sdu->is_last)
-    entity->tx_next = (entity->tx_next + 1) % entity->sn_modulus;
+    entity->tx_next = (entity->tx_next + 1) % entity->tx_sn.modulus;
 
   ret = serialize_sdu(entity, sdu, buffer, size);
 
@@ -569,6 +574,11 @@ void nr_rlc_entity_um_recv_sdu(nr_rlc_entity_t *_entity,
 
   entity->common.stats.rxsdu_pkts++;
   entity->common.stats.rxsdu_bytes += size;
+
+  if (entity->tx_sn.length == 0) {
+    LOG_E(RLC, "SDU for a UM entity that only receives, dropping it\n");
+    return;
+  }
 
   if (size > NR_SDU_MAX) {
     // the size comes from the upper layers, in the end from a GTP-U peer
@@ -632,7 +642,7 @@ static void check_t_reassembly(nr_rlc_entity_um_t *entity)
   entity->rx_next_reassembly = entity->rx_timer_trigger;
   while (sdu_delivered(entity, entity->rx_next_reassembly))
     entity->rx_next_reassembly = (entity->rx_next_reassembly + 1)
-                                     % entity->sn_modulus;
+                                     % entity->rx_sn.modulus;
 
   /* discard all segments < entity->rx_next_reassembly */
   cur = entity->rx_list;
@@ -652,7 +662,7 @@ static void check_t_reassembly(nr_rlc_entity_um_t *entity)
 
   if (sn_compare_rx(entity, entity->rx_next_highest,
                     (entity->rx_next_reassembly + 1)
-                        % entity->sn_modulus) > 0 ||
+                        % entity->rx_sn.modulus) > 0 ||
       (entity->rx_next_highest == entity->rx_next_reassembly + 1 &&
        sdu_has_missing_bytes(entity, entity->rx_next_reassembly))) {
     entity->t_reassembly_start = entity->t_current;

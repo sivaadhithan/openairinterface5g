@@ -14,10 +14,9 @@ typedef struct {
 
   /* configuration */
   int t_reassembly;
-  int sn_field_length;
-
-  int sn_modulus;
-  int window_size;
+  /* the SN length of the DL and the UL are configured separately */
+  nr_rlc_sn_t rx_sn;
+  nr_rlc_sn_t tx_sn;
 
   /* runtime rx */
   int rx_next_highest;

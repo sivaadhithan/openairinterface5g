@@ -21,10 +21,9 @@ typedef struct {
   int poll_pdu;              /* -1 means infinity */
   int poll_byte;             /* -1 means infinity */
   int max_retx_threshold;
-  int sn_field_length;
-
-  int sn_modulus;
-  int window_size;
+  /* the SN length of the DL and the UL are configured separately */
+  nr_rlc_sn_t rx_sn;
+  nr_rlc_sn_t tx_sn;
 
   /* runtime rx */
   int rx_next;

@@ -20,7 +20,7 @@ static int compute_pdu_header_size(nr_rlc_entity_am_t *entity,
 {
   int header_size = 2;
   /* one more byte if SN field length is 18 */
-  if (entity->sn_field_length == 18)
+  if (entity->tx_sn.length == 18)
     header_size++;
   /* two more bytes for SO if SDU segment is not the first */
   if (!sdu->is_first) header_size += 2;
@@ -35,14 +35,14 @@ static int modulus_rx(nr_rlc_entity_am_t *entity, int a)
 {
   /* as per 38.322 7.1, modulus base is rx_next */
   int r = a - entity->rx_next;
-  if (r < 0) r += entity->sn_modulus;
+  if (r < 0) r += entity->rx_sn.modulus;
   return r;
 }
 
 static inline int modulus_tx(nr_rlc_entity_am_t *entity, int a)
 {
   int r = a - entity->tx_next_ack;
-  if (r < 0) r += entity->sn_modulus;
+  if (r < 0) r += entity->tx_sn.modulus;
   return r;
 }
 
@@ -51,7 +51,7 @@ static int sn_in_recv_window(void *_entity, int sn)
   nr_rlc_entity_am_t *entity = _entity;
   int mod_sn = modulus_rx(entity, sn);
   /* we simplify rx_next <= sn < rx_next + am_window_size */
-  return mod_sn < entity->window_size;
+  return mod_sn < entity->rx_sn.window_size;
 }
 
 static int sn_compare_rx(void *_entity, int a, int b)
@@ -226,7 +226,7 @@ static void reception_actions(nr_rlc_entity_am_t *entity, nr_rlc_pdu_t *pdu)
   int x = pdu->sn;
 
   if (sn_compare_rx(entity, x, entity->rx_next_highest) >= 0)
-    entity->rx_next_highest = (x + 1) % entity->sn_modulus;
+    entity->rx_next_highest = (x + 1) % entity->rx_sn.modulus;
 
   if (sdu_full(entity, x)) {
     reassemble_and_deliver(entity, x);
@@ -234,7 +234,7 @@ static void reception_actions(nr_rlc_entity_am_t *entity, nr_rlc_pdu_t *pdu)
     if (x == entity->rx_highest_status) {
       int rx_highest_status = entity->rx_highest_status;
       while (sdu_delivered(entity, rx_highest_status))
-        rx_highest_status = (rx_highest_status + 1) % entity->sn_modulus;
+        rx_highest_status = (rx_highest_status + 1) % entity->rx_sn.modulus;
       entity->rx_highest_status = rx_highest_status;
     }
 
@@ -259,7 +259,7 @@ static void reception_actions(nr_rlc_entity_am_t *entity, nr_rlc_pdu_t *pdu)
         } while (l != NULL);
         nr_rlc_rx_manager_clear_pdu(entity->rx, rx_next);
         count++;
-        rx_next = (rx_next + 1) % entity->sn_modulus;
+        rx_next = (rx_next + 1) % entity->rx_sn.modulus;
         l = nr_rlc_rx_manager_get_pdu_from_sn(entity->rx, rx_next);
       }
       entity->rx_next = rx_next;
@@ -271,20 +271,20 @@ static void reception_actions(nr_rlc_entity_am_t *entity, nr_rlc_pdu_t *pdu)
   if (entity->t_reassembly_start) {
     if (entity->rx_next_status_trigger == entity->rx_next ||
         (entity->rx_next_status_trigger == (entity->rx_next + 1)
-                                             % entity->sn_modulus &&
+                                             % entity->rx_sn.modulus &&
          !sdu_has_missing_bytes(entity, entity->rx_next)) ||
         (!sn_in_recv_window(entity, entity->rx_next_status_trigger) &&
          entity->rx_next_status_trigger !=
-           (entity->rx_next + entity->window_size) % entity->sn_modulus)) {
+           (entity->rx_next + entity->rx_sn.window_size) % entity->rx_sn.modulus)) {
       entity->t_reassembly_start = 0;
     }
   }
 
   if (entity->t_reassembly_start == 0) {
     if (sn_compare_rx(entity, entity->rx_next_highest,
-                      (entity->rx_next + 1) % entity->sn_modulus) > 0 ||
+                      (entity->rx_next + 1) % entity->rx_sn.modulus) > 0 ||
         (entity->rx_next_highest == (entity->rx_next + 1)
-                                      % entity->sn_modulus &&
+                                      % entity->rx_sn.modulus &&
          sdu_has_missing_bytes(entity, entity->rx_next))) {
       entity->t_reassembly_start = entity->t_current;
       entity->rx_next_status_trigger = entity->rx_next_highest;
@@ -342,10 +342,10 @@ static void process_control_pdu(nr_rlc_entity_am_t *entity,
     LOG_E(RLC, "discard PDU, CPT not 0 (%d)\n", cpt);
     goto err;
   }
-  ack_sn = nr_rlc_pdu_decoder_get_bits(&decoder, entity->sn_field_length); R(decoder);
+  ack_sn = nr_rlc_pdu_decoder_get_bits(&decoder, entity->tx_sn.length); R(decoder);
   e1 = nr_rlc_pdu_decoder_get_bits(&decoder, 1); R(decoder);
   /* r bits */
-  if (entity->sn_field_length == 18) {
+  if (entity->tx_sn.length == 18) {
     nr_rlc_pdu_decoder_get_bits(&decoder, 1); R(decoder);
   } else {
     nr_rlc_pdu_decoder_get_bits(&decoder, 7); R(decoder);
@@ -366,12 +366,12 @@ static void process_control_pdu(nr_rlc_entity_am_t *entity,
    * increasing order)
    */
   while (e1) {
-    nack_sn = nr_rlc_pdu_decoder_get_bits(&decoder, entity->sn_field_length); R(decoder);
+    nack_sn = nr_rlc_pdu_decoder_get_bits(&decoder, entity->tx_sn.length); R(decoder);
     e1 = nr_rlc_pdu_decoder_get_bits(&decoder, 1); R(decoder);
     e2 = nr_rlc_pdu_decoder_get_bits(&decoder, 1); R(decoder);
     e3 = nr_rlc_pdu_decoder_get_bits(&decoder, 1); R(decoder);
     /* r bits */
-    if (entity->sn_field_length == 18) {
+    if (entity->tx_sn.length == 18) {
       nr_rlc_pdu_decoder_get_bits(&decoder, 3); R(decoder);
     } else {
       nr_rlc_pdu_decoder_get_bits(&decoder, 1); R(decoder);
@@ -393,7 +393,7 @@ static void process_control_pdu(nr_rlc_entity_am_t *entity,
       so_end = -1;
 
     for (i = 0; i < range; i++) {
-      int cur_nack_sn  = (nack_sn + i) % entity->sn_modulus;
+      int cur_nack_sn  = (nack_sn + i) % entity->tx_sn.modulus;
       int cur_so_start = i == 0 ?         so_start : 0;
       int cur_so_end   = i == range - 1 ? so_end : -1;
 
@@ -436,10 +436,10 @@ static void process_control_pdu(nr_rlc_entity_am_t *entity,
   nr_rlc_pdu_decoder_get_bits(&decoder, 1);             /* dc */
 
   cpt = nr_rlc_pdu_decoder_get_bits(&decoder, 3);
-  ack_sn = nr_rlc_pdu_decoder_get_bits(&decoder, entity->sn_field_length);
+  ack_sn = nr_rlc_pdu_decoder_get_bits(&decoder, entity->tx_sn.length);
   e1 = nr_rlc_pdu_decoder_get_bits(&decoder, 1);
   /* r bits */
-  if (entity->sn_field_length == 18) {
+  if (entity->tx_sn.length == 18) {
     nr_rlc_pdu_decoder_get_bits(&decoder, 1);
   } else {
     nr_rlc_pdu_decoder_get_bits(&decoder, 7);
@@ -453,12 +453,12 @@ static void process_control_pdu(nr_rlc_entity_am_t *entity,
 
   int last_counted_sn = -1;
   while (e1) {
-    nack_sn = nr_rlc_pdu_decoder_get_bits(&decoder, entity->sn_field_length);
+    nack_sn = nr_rlc_pdu_decoder_get_bits(&decoder, entity->tx_sn.length);
     e1 = nr_rlc_pdu_decoder_get_bits(&decoder, 1);
     e2 = nr_rlc_pdu_decoder_get_bits(&decoder, 1);
     e3 = nr_rlc_pdu_decoder_get_bits(&decoder, 1);
     /* r bits */
-    if (entity->sn_field_length == 18) {
+    if (entity->tx_sn.length == 18) {
       nr_rlc_pdu_decoder_get_bits(&decoder, 3);
     } else {
       nr_rlc_pdu_decoder_get_bits(&decoder, 1);
@@ -481,7 +481,7 @@ static void process_control_pdu(nr_rlc_entity_am_t *entity,
 
     /* process nacks */
     for (i = 0; i < range; i++) {
-      int cur_nack_sn  = (nack_sn + i) % entity->sn_modulus;
+      int cur_nack_sn  = (nack_sn + i) % entity->tx_sn.modulus;
       int cur_so_start = i == 0 ?         so_start : 0;
       int cur_so_end   = i == range - 1 ? so_end : -1;
 
@@ -645,7 +645,7 @@ lists_over:
      * received for the SN 'poll_sn' - check NACK case (ACK done above)
      */
     if (sn_compare_tx(entity, nack_sn, entity->poll_sn) <= 0 &&
-        sn_compare_tx(entity, entity->poll_sn, (nack_sn + range) % entity->sn_modulus) < 0)
+        sn_compare_tx(entity, entity->poll_sn, (nack_sn + range) % entity->tx_sn.modulus) < 0)
       entity->t_poll_retransmit_start = 0;
   } /* while (e1) */
 
@@ -771,11 +771,11 @@ void nr_rlc_entity_am_recv_pdu(nr_rlc_entity_t *_entity,
   is_first = (si & 0x2) == 0;
   is_last = (si & 0x1) == 0;
 
-  if (entity->sn_field_length == 18) {
+  if (entity->rx_sn.length == 18) {
     nr_rlc_pdu_decoder_get_bits(&decoder, 2); R(decoder);
   }
 
-  sn = nr_rlc_pdu_decoder_get_bits(&decoder, entity->sn_field_length);
+  sn = nr_rlc_pdu_decoder_get_bits(&decoder, entity->rx_sn.length);
   R(decoder);
 
   if (!is_first) {
@@ -843,7 +843,7 @@ void nr_rlc_entity_am_recv_pdu(nr_rlc_entity_t *_entity,
      * trigger no matter what.
      * todo: delay status triggering properly
      */
-    int v = (entity->rx_next + entity->window_size) % entity->sn_modulus;
+    int v = (entity->rx_next + entity->rx_sn.window_size) % entity->rx_sn.modulus;
     entity->status_triggered = 1;
     if (!(sn_compare_rx(entity, sn, entity->rx_highest_status) < 0 ||
           sn_compare_rx(entity, sn, v) >= 0)) {
@@ -878,8 +878,8 @@ static int is_window_stalling(nr_rlc_entity_am_t *entity)
    */
   return !(sn_compare_tx(entity, entity->tx_next_ack, entity->tx_next) <= 0 &&
            sn_compare_tx(entity, entity->tx_next,
-                         (entity->tx_next_ack + entity->window_size) %
-                           entity->sn_modulus) < 0);
+                         (entity->tx_next_ack + entity->tx_sn.window_size) %
+                           entity->tx_sn.modulus) < 0);
 }
 
 static void include_poll(nr_rlc_entity_am_t *entity, char *buffer)
@@ -893,8 +893,8 @@ static void include_poll(nr_rlc_entity_am_t *entity, char *buffer)
   /* set POLL_SN to highest SN submitted to lower layer
    * (this is: entity->tx_next - 1) (todo: be sure of this)
    */
-  entity->poll_sn = (entity->tx_next - 1 + entity->sn_modulus)
-                      % entity->sn_modulus;
+  entity->poll_sn = (entity->tx_next - 1 + entity->tx_sn.modulus)
+                      % entity->tx_sn.modulus;
 
   /* start/restart t_poll_retransmit */
   entity->t_poll_retransmit_start = entity->t_current;
@@ -936,11 +936,11 @@ static int serialize_sdu(nr_rlc_entity_am_t *entity,
   nr_rlc_pdu_encoder_put_bits(&encoder, 1-sdu->is_first,1);/* 1st bit of SI */
   nr_rlc_pdu_encoder_put_bits(&encoder, 1-sdu->is_last,1); /* 2nd bit of SI */
 
-  if (entity->sn_field_length == 18)
+  if (entity->tx_sn.length == 18)
     nr_rlc_pdu_encoder_put_bits(&encoder, 0, 2);                       /* R */
 
   nr_rlc_pdu_encoder_put_bits(&encoder, sdu->sdu->sn,
-                                        entity->sn_field_length);     /* SN */
+                                        entity->tx_sn.length);     /* SN */
 
   if (!sdu->is_first)
     nr_rlc_pdu_encoder_put_bits(&encoder, sdu->so, 16);               /* SO */
@@ -1015,7 +1015,7 @@ static nr_rlc_pdu_t *get_first_rx_pdu(nr_rlc_entity_am_t *entity)
     nr_rlc_pdu_t *ret = nr_rlc_rx_manager_get_pdu_from_sn(entity->rx, sn);
     if (ret)
       return ret;
-    sn = (sn + 1) % entity->sn_modulus;
+    sn = (sn + 1) % entity->rx_sn.modulus;
   }
 
   return nr_rlc_rx_manager_get_pdu_from_sn(entity->rx, sn);
@@ -1037,7 +1037,7 @@ static nr_rlc_pdu_t *get_next_rx_pdu(nr_rlc_entity_am_t *entity,
   if (cur->sn == entity->rx_highest_status)
     return NULL;
 
-  int first_sn = (cur->sn + 1) % entity->sn_modulus;
+  int first_sn = (cur->sn + 1) % entity->rx_sn.modulus;
   int last_sn = entity->rx_highest_status;
   int sn = first_sn;
 
@@ -1045,7 +1045,7 @@ static nr_rlc_pdu_t *get_next_rx_pdu(nr_rlc_entity_am_t *entity,
     nr_rlc_pdu_t *ret = nr_rlc_rx_manager_get_pdu_from_sn(entity->rx, sn);
     if (ret)
       return ret;
-    sn = (sn + 1) % entity->sn_modulus;
+    sn = (sn + 1) % entity->rx_sn.modulus;
   }
 
   return nr_rlc_rx_manager_get_pdu_from_sn(entity->rx, sn);
@@ -1099,7 +1099,7 @@ next_pdu:
 
     /* already processed => next SDU to rx_highest_status - 1 to be nacked */
     if (cur->data == NULL) {
-      ret.sn_start = (cur->sn + 1) % entity->sn_modulus;
+      ret.sn_start = (cur->sn + 1) % entity->rx_sn.modulus;
       /* don't report if out of reporting window */
       if (sn_compare_rx(entity, entity->rx_highest_status,
                         ret.sn_start) <= 0) {
@@ -1107,8 +1107,8 @@ next_pdu:
         return ret;
       }
       ret.so_start = 0;
-      ret.sn_end   = (entity->rx_highest_status - 1 + entity->sn_modulus) %
-                        entity->sn_modulus;
+      ret.sn_end   = (entity->rx_highest_status - 1 + entity->rx_sn.modulus) %
+                        entity->rx_sn.modulus;
       ret.so_end   = 0xffff;
       return ret;
     }
@@ -1116,7 +1116,7 @@ next_pdu:
      * to rx_highest_status-1 to be nacked
      */
     if (last_reached) {
-      ret.sn_start = (cur->sn + 1) % entity->sn_modulus;
+      ret.sn_start = (cur->sn + 1) % entity->rx_sn.modulus;
       ret.so_start = 0;
     } else {
       ret.sn_start = cur->sn;
@@ -1128,8 +1128,8 @@ next_pdu:
       ret.sn_start = -1;
       return ret;
     }
-    ret.sn_end   = (entity->rx_highest_status - 1 + entity->sn_modulus) %
-                      entity->sn_modulus;
+    ret.sn_end   = (entity->rx_highest_status - 1 + entity->rx_sn.modulus) %
+                      entity->rx_sn.modulus;
     ret.so_end   = 0xffff;
     return ret;
   }
@@ -1139,7 +1139,7 @@ next_pdu:
   /* no discontinuity in data => process to next PDU */
   if (cur->sn == sn && max_so >= cur->so - 1)
     goto next_pdu;
-  if (cur->sn == (sn + 1) % entity->sn_modulus && last_reached &&
+  if (cur->sn == (sn + 1) % entity->rx_sn.modulus && last_reached &&
       cur->is_first) {
     last_reached = 0;
     max_so       = 0;
@@ -1168,7 +1168,7 @@ next_pdu:
 
   /* discontinuity between different SDUs */
   if (last_reached) {
-    ret.sn_start = (sn + 1) % entity->sn_modulus;
+    ret.sn_start = (sn + 1) % entity->rx_sn.modulus;
     ret.so_start = 0;
   } else {
     ret.sn_start = sn;
@@ -1183,7 +1183,7 @@ next_pdu:
 set_end_different_sdu:
   /* if cur is the head of a SDU, then use cur-1 */
   if (cur->is_first) {
-    ret.sn_end = (cur->sn - 1 + entity->sn_modulus) % entity->sn_modulus;
+    ret.sn_end = (cur->sn - 1 + entity->rx_sn.modulus) % entity->rx_sn.modulus;
     ret.so_end = 0xffff;
   } else {
     ret.sn_end = cur->sn;
@@ -1191,8 +1191,8 @@ set_end_different_sdu:
   }
   /* don't go more than rx_highest_status - 1 */
   if (sn_compare_rx(entity, entity->rx_highest_status, ret.sn_end) <= 0) {
-    ret.sn_end = (entity->rx_highest_status - 1 + entity->sn_modulus) %
-                      entity->sn_modulus;
+    ret.sn_end = (entity->rx_highest_status - 1 + entity->rx_sn.modulus) %
+                      entity->rx_sn.modulus;
     ret.so_end   = 0xffff;
     ret.next = NULL;
   }
@@ -1202,7 +1202,7 @@ set_end_different_sdu:
 
 static int nack_size(nr_rlc_entity_am_t *entity, missing_data_t *m)
 {
-  int nack_length = 2 + (entity->sn_field_length == 18);
+  int nack_length = 2 + (entity->rx_sn.length == 18);
 
   if (m->sn_start == m->sn_end) {
     /* only nack_sn, no so_start/end, no nack range */
@@ -1227,7 +1227,7 @@ static void get_e1_position(nr_rlc_entity_am_t *entity,
                             nr_rlc_pdu_encoder_t *encoder,
                             int *e1_byte, int *e1_bit)
 {
-  if (entity->sn_field_length == 18) {
+  if (entity->rx_sn.length == 18) {
     *e1_byte = encoder->byte + 2;
     *e1_bit = 5;
   } else {
@@ -1248,7 +1248,7 @@ static int generate_missing(nr_rlc_entity_am_t *entity,
                             int *generation_truncated,
                             unsigned char **so_end_address)
 {
-  int r_bits = entity->sn_field_length == 18 ? 3 : 1;
+  int r_bits = entity->rx_sn.length == 18 ? 3 : 1;
   int last_nack_generated = -1;
   int sn_start;
   int so_start;
@@ -1260,8 +1260,8 @@ static int generate_missing(nr_rlc_entity_am_t *entity,
   int e3;
 
   /* be careful to limit a range to 255 SNs, that is: cut if needed */
-  sn_count = (m->sn_end - m->sn_start + entity->sn_modulus)
-              % entity->sn_modulus + 1;
+  sn_count = (m->sn_end - m->sn_start + entity->rx_sn.modulus)
+              % entity->rx_sn.modulus + 1;
 
   sn_start = m->sn_start;
 
@@ -1290,7 +1290,7 @@ static int generate_missing(nr_rlc_entity_am_t *entity,
       so_end = m->so_end;
     } else {
       /* previous ranges */
-      sn_end = (sn_start + 254) % entity->sn_modulus;
+      sn_end = (sn_start + 254) % entity->rx_sn.modulus;
       so_end = 0xffff;
     }
 
@@ -1334,7 +1334,7 @@ static int generate_missing(nr_rlc_entity_am_t *entity,
 
     /* nack_sn */
     nr_rlc_pdu_encoder_put_bits(encoder, sn_start,
-                                entity->sn_field_length);
+                                entity->rx_sn.length);
     last_nack_generated = sn_start;
     /* e1 = 0 (set later if needed) */
     nr_rlc_pdu_encoder_put_bits(encoder, 0, 1);
@@ -1358,7 +1358,7 @@ static int generate_missing(nr_rlc_entity_am_t *entity,
     }
 
     sn_count -= cur_sn_count;
-    sn_start = (sn_start + cur_sn_count) % entity->sn_modulus;
+    sn_start = (sn_start + cur_sn_count) % entity->rx_sn.modulus;
   }
 
   return last_nack_generated;
@@ -1383,7 +1383,7 @@ static int generate_status(nr_rlc_entity_am_t *entity, char *buffer, int size)
     return 0;
 
   /* initial last_nack is rx_next - 1 */
-  last_nack = (entity->rx_next - 1 + entity->sn_modulus) % entity->sn_modulus;
+  last_nack = (entity->rx_next - 1 + entity->rx_sn.modulus) % entity->rx_sn.modulus;
 
   nr_rlc_pdu_encoder_init(&encoder, buffer, size);
 
@@ -1396,7 +1396,7 @@ static int generate_status(nr_rlc_entity_am_t *entity, char *buffer, int size)
    * there is a nack following
    */
   e1_byte = 2;
-  e1_bit = entity->sn_field_length == 18 ? 1 : 7;
+  e1_bit = entity->rx_sn.length == 18 ? 1 : 7;
 
   while (cur != NULL) {
     m = next_missing(entity, cur, check_head);
@@ -1425,8 +1425,8 @@ static int generate_status(nr_rlc_entity_am_t *entity, char *buffer, int size)
   }
 
   /* put ack_sn, which is last_nack + 1 */
-  ack_sn = (last_nack + 1) % entity->sn_modulus;
-  if (entity->sn_field_length == 12) {
+  ack_sn = (last_nack + 1) % entity->rx_sn.modulus;
+  if (entity->rx_sn.length == 12) {
     buffer[0] = ack_sn >> 8;
     buffer[1] = ack_sn & 255;
   } else {
@@ -1460,7 +1460,7 @@ static int status_to_report(nr_rlc_entity_am_t *entity)
 static int missing_size(nr_rlc_entity_am_t *entity, missing_data_t *m,
                         int *size, int maxsize)
 {
-  int r_bits = entity->sn_field_length == 18 ? 3 : 1;
+  int r_bits = entity->rx_sn.length == 18 ? 3 : 1;
   int range_count = 0;
   int sn_start;
   int so_start;
@@ -1470,8 +1470,8 @@ static int missing_size(nr_rlc_entity_am_t *entity, missing_data_t *m,
   missing_data_t m_nack;
 
   /* be careful to limit a range to 255 SNs, that is: cut if needed */
-  sn_count = (m->sn_end - m->sn_start + entity->sn_modulus)
-              % entity->sn_modulus + 1;
+  sn_count = (m->sn_end - m->sn_start + entity->rx_sn.modulus)
+              % entity->rx_sn.modulus + 1;
 
   sn_start = m->sn_start;
 
@@ -1500,7 +1500,7 @@ static int missing_size(nr_rlc_entity_am_t *entity, missing_data_t *m,
       so_end = m->so_end;
     } else {
       /* previous ranges */
-      sn_end = (sn_start + 254) % entity->sn_modulus;
+      sn_end = (sn_start + 254) % entity->rx_sn.modulus;
       so_end = 0xffff;
     }
 
@@ -1517,23 +1517,23 @@ static int missing_size(nr_rlc_entity_am_t *entity, missing_data_t *m,
     if (sn_start == sn_end) {
       if (so_start == 0 && so_end == 0xffff) {
         /* only nack_sn, no so_start/end, no nack range */
-        *size += (entity->sn_field_length + 3 + r_bits) / 8;
+        *size += (entity->rx_sn.length + 3 + r_bits) / 8;
       } else {
         /* nack_sn + so_start/end, no nack range */
-        *size += (entity->sn_field_length + 3 + r_bits + 16*2) / 8;
+        *size += (entity->rx_sn.length + 3 + r_bits + 16*2) / 8;
       }
     } else {
       if (so_start == 0 && so_end == 0xffff) {
         /* nack_sn + nack range, no so_start/end */
-        *size += (entity->sn_field_length + 3 + r_bits + 8) / 8;
+        *size += (entity->rx_sn.length + 3 + r_bits + 8) / 8;
       } else {
         /* nack_sn + so_start/end + nack range */
-        *size += (entity->sn_field_length + 3 + r_bits + 16*2 + 8) / 8;
+        *size += (entity->rx_sn.length + 3 + r_bits + 16*2 + 8) / 8;
       }
     }
 
     sn_count -= cur_sn_count;
-    sn_start = (sn_start + cur_sn_count) % entity->sn_modulus;
+    sn_start = (sn_start + cur_sn_count) % entity->rx_sn.modulus;
     range_count++;
   }
 
@@ -1686,7 +1686,7 @@ static int generate_tx_pdu(nr_rlc_entity_am_t *entity, char *buffer, int size)
   /* assign SN to SDU */
   if (sdu->sdu->sn == -1) {
     sdu->sdu->sn = entity->tx_next;
-    entity->tx_next = (entity->tx_next + 1) % entity->sn_modulus;
+    entity->tx_next = (entity->tx_next + 1) % entity->tx_sn.modulus;
   }
 
   /* segment if necessary */
@@ -1971,7 +1971,7 @@ static void check_t_reassembly(nr_rlc_entity_am_t *entity)
   /* update RX_Highest_Status */
   sn = entity->rx_next_status_trigger;
   while (sdu_delivered(entity, sn))
-    sn = (sn + 1) % entity->sn_modulus;
+    sn = (sn + 1) % entity->rx_sn.modulus;
   entity->rx_highest_status = sn;
   entity->cached_status_valid = false;
 
@@ -1979,9 +1979,9 @@ static void check_t_reassembly(nr_rlc_entity_am_t *entity)
   entity->status_triggered = 1;
 
   if (sn_compare_rx(entity, entity->rx_next_highest,
-                    (entity->rx_highest_status+1) % entity->sn_modulus) > 0 ||
+                    (entity->rx_highest_status+1) % entity->rx_sn.modulus) > 0 ||
       (entity->rx_next_highest ==
-         (entity->rx_highest_status+1) % entity->sn_modulus &&
+         (entity->rx_highest_status+1) % entity->rx_sn.modulus &&
        sdu_has_missing_bytes(entity, entity->rx_highest_status))) {
     entity->t_reassembly_start = entity->t_current;
     entity->rx_next_status_trigger = entity->rx_next_highest;

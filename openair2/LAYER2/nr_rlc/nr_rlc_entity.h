@@ -80,6 +80,13 @@ typedef struct {
   int retx_size;
 } nr_rlc_entity_buffer_status_t;
 
+/* sequence numbers of one direction */
+typedef struct {
+  int length; /* sn-FieldLength in bits, 0 in the missing direction of a unidirectional UM entity */
+  int modulus;
+  int window_size;
+} nr_rlc_sn_t;
+
 typedef struct nr_rlc_entity_s {
   /* functions provided by the RLC module */
   void (*recv_pdu)(struct nr_rlc_entity_s *entity, char *buffer, int size);
@@ -137,20 +144,24 @@ nr_rlc_entity_t *new_nr_rlc_entity_am(int rx_maxsize,
                                       int poll_pdu,
                                       int poll_byte,
                                       int max_retx_threshold,
-                                      int sn_field_length);
+                                      int rx_sn_length,
+                                      int tx_sn_length);
 
+/* an SN length of 0 is for the missing direction of a unidirectional entity */
 nr_rlc_entity_t *new_nr_rlc_entity_um(int rx_maxsize,
                                       int tx_maxsize,
                                       void (*deliver_sdu)(void *deliver_sdu_data, nr_rlc_entity_t *entity, char *buf, int size),
                                       void *deliver_sdu_data,
                                       int t_reassembly,
-                                      int sn_field_length);
+                                      int rx_sn_length,
+                                      int tx_sn_length);
 
 nr_rlc_entity_t *new_nr_rlc_entity_tm(int tx_maxsize,
                                       void (*deliver_sdu)(void *deliver_sdu_data, nr_rlc_entity_t *entity, char *buf, int size),
                                       void *deliver_sdu_data);
 
-void nr_rlc_entity_um_reconfigure(nr_rlc_entity_t *_entity, int t_reassembly, int *sn_field_length);
+/* reconfiguration: an SN length of 0 means no change. A new SN length re-establishes the entity */
+void nr_rlc_entity_um_reconfigure(nr_rlc_entity_t *_entity, int t_reassembly, int rx_sn_length, int tx_sn_length);
 
 void nr_rlc_entity_am_reconfigure(nr_rlc_entity_t *_entity,
                                   int t_poll_retransmit,
@@ -159,6 +170,7 @@ void nr_rlc_entity_am_reconfigure(nr_rlc_entity_t *_entity,
                                   int poll_pdu,
                                   int poll_byte,
                                   int max_retx_threshold,
-                                  int *sn_field_length);
+                                  int rx_sn_length,
+                                  int tx_sn_length);
 
 #endif /* _NR_RLC_ENTITY_H_ */

@@ -54,6 +54,11 @@ static void nr_rlc_entity_get_stats(
     out->txsdu_avg_time_to_tx = 0;
 }
 
+static nr_rlc_sn_t get_sn(int length)
+{
+  return (nr_rlc_sn_t){.length = length, .modulus = 1 << length, .window_size = (1 << length) / 2};
+}
+
 nr_rlc_entity_t *new_nr_rlc_entity_am(int rx_maxsize,
                                       int tx_maxsize,
                                       void (*deliver_sdu)(void *deliver_sdu_data, nr_rlc_entity_t *entity, char *buf, int size),
@@ -70,7 +75,8 @@ nr_rlc_entity_t *new_nr_rlc_entity_am(int rx_maxsize,
                                       int poll_pdu,
                                       int poll_byte,
                                       int max_retx_threshold,
-                                      int sn_field_length)
+                                      int rx_sn_length,
+                                      int tx_sn_length)
 {
   nr_rlc_entity_am_t *ret;
 
@@ -89,12 +95,11 @@ nr_rlc_entity_t *new_nr_rlc_entity_am(int rx_maxsize,
   ret->poll_pdu           = poll_pdu;
   ret->poll_byte          = poll_byte;
   ret->max_retx_threshold = max_retx_threshold;
-  ret->sn_field_length    = sn_field_length;
 
-  AssertFatal(sn_field_length == 12 || sn_field_length == 18, "Wrong SN field_length (%d), must be 12 or 18\n", sn_field_length);
-
-  ret->sn_modulus = 1 << ret->sn_field_length;
-  ret->window_size = ret->sn_modulus / 2;
+  AssertFatal(rx_sn_length == 12 || rx_sn_length == 18, "Wrong RX SN length (%d), must be 12 or 18\n", rx_sn_length);
+  AssertFatal(tx_sn_length == 12 || tx_sn_length == 18, "Wrong TX SN length (%d), must be 12 or 18\n", tx_sn_length);
+  ret->rx_sn = get_sn(rx_sn_length);
+  ret->tx_sn = get_sn(tx_sn_length);
 
   ret->common.recv_pdu           = nr_rlc_entity_am_recv_pdu;
   ret->common.buffer_status      = nr_rlc_entity_am_buffer_status;
@@ -126,7 +131,7 @@ nr_rlc_entity_t *new_nr_rlc_entity_am(int rx_maxsize,
    */
   ret->common.txsdu_avg_time_to_tx = time_average_new(100 * 1000, 1024);
 
-  ret->rx = nr_rlc_new_rx_manager(1 << (sn_field_length - 1));
+  ret->rx = nr_rlc_new_rx_manager(ret->rx_sn.window_size);
 
   return (nr_rlc_entity_t *)ret;
 }
@@ -136,7 +141,8 @@ nr_rlc_entity_t *new_nr_rlc_entity_um(int rx_maxsize,
                                       void (*deliver_sdu)(void *deliver_sdu_data, nr_rlc_entity_t *entity, char *buf, int size),
                                       void *deliver_sdu_data,
                                       int t_reassembly,
-                                      int sn_field_length)
+                                      int rx_sn_length,
+                                      int tx_sn_length)
 {
   nr_rlc_entity_um_t *ret;
 
@@ -150,12 +156,11 @@ nr_rlc_entity_t *new_nr_rlc_entity_um(int rx_maxsize,
   ret->rx_maxsize = rx_maxsize;
 
   ret->t_reassembly    = t_reassembly;
-  ret->sn_field_length = sn_field_length;
 
-  AssertFatal(sn_field_length == 6 || sn_field_length == 12, "Wrong SN field_length (%d), must be 6 or 12\n", sn_field_length);
-
-  ret->sn_modulus = 1 << ret->sn_field_length;
-  ret->window_size = ret->sn_modulus / 2;
+  AssertFatal(rx_sn_length == 0 || rx_sn_length == 6 || rx_sn_length == 12, "Wrong RX SN length (%d)\n", rx_sn_length);
+  AssertFatal(tx_sn_length == 0 || tx_sn_length == 6 || tx_sn_length == 12, "Wrong TX SN length (%d)\n", tx_sn_length);
+  ret->rx_sn = get_sn(rx_sn_length);
+  ret->tx_sn = get_sn(tx_sn_length);
 
   ret->common.recv_pdu           = nr_rlc_entity_um_recv_pdu;
   ret->common.buffer_status      = nr_rlc_entity_um_buffer_status;
@@ -223,12 +228,24 @@ nr_rlc_entity_t *new_nr_rlc_entity_tm(int tx_maxsize,
   return (nr_rlc_entity_t *)ret;
 }
 
-void nr_rlc_entity_um_reconfigure(nr_rlc_entity_t *_entity, int t_reassembly, int *sn_field_length)
+/* TS 38.331, sn-FieldLength: changed only with a re-establishment, the state with the old SN length is void.
+ * Returns true if the length changed */
+static bool update_sn(nr_rlc_sn_t *sn, int length)
+{
+  if (length == 0 || length == sn->length)
+    return false;
+  *sn = get_sn(length);
+  return true;
+}
+
+void nr_rlc_entity_um_reconfigure(nr_rlc_entity_t *_entity, int t_reassembly, int rx_sn_length, int tx_sn_length)
 {
   nr_rlc_entity_um_t *entity = (nr_rlc_entity_um_t *)_entity;
   entity->t_reassembly = t_reassembly;
-  if (sn_field_length)
-    entity->sn_field_length = *sn_field_length;
+  const bool rx_changed = update_sn(&entity->rx_sn, rx_sn_length);
+  const bool tx_changed = update_sn(&entity->tx_sn, tx_sn_length);
+  if (rx_changed || tx_changed)
+    nr_rlc_entity_um_reestablishment(_entity);
 }
 
 void nr_rlc_entity_am_reconfigure(nr_rlc_entity_t *_entity,
@@ -238,7 +255,8 @@ void nr_rlc_entity_am_reconfigure(nr_rlc_entity_t *_entity,
                                   int poll_pdu,
                                   int poll_byte,
                                   int max_retx_threshold,
-                                  int *sn_field_length)
+                                  int rx_sn_length,
+                                  int tx_sn_length)
 {
   nr_rlc_entity_am_t *entity = (nr_rlc_entity_am_t *)_entity;
   entity->t_poll_retransmit = t_poll_retransmit;
@@ -247,8 +265,12 @@ void nr_rlc_entity_am_reconfigure(nr_rlc_entity_t *_entity,
   entity->poll_pdu = poll_pdu;
   entity->poll_byte = poll_byte;
   entity->max_retx_threshold = max_retx_threshold;
-  if (sn_field_length && entity->sn_field_length != *sn_field_length) {
-    entity->sn_field_length = *sn_field_length;
-    entity->cached_status_valid = false;
+  const bool rx_changed = update_sn(&entity->rx_sn, rx_sn_length);
+  const bool tx_changed = update_sn(&entity->tx_sn, tx_sn_length);
+  if (rx_changed || tx_changed)
+    nr_rlc_entity_am_reestablishment(_entity);
+  if (rx_changed) {
+    nr_rlc_free_rx_manager(entity->rx);
+    entity->rx = nr_rlc_new_rx_manager(entity->rx_sn.window_size);
   }
 }

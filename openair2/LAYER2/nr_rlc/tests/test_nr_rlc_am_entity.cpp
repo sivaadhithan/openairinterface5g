@@ -56,6 +56,7 @@ TEST(nr_rlc_am_entity, test_init)
                                                  -1,
                                                  -1,
                                                  8,
+                                                 12,
                                                  12);
   char buf[30];
   EXPECT_EQ(entity->generate_pdu(entity, buf, sizeof(buf)), 0) << "No PDCP SDU provided to RLC, expected no RLC PDUS";
@@ -79,6 +80,7 @@ TEST(nr_rlc_am_entity, test_segmentation_reassembly)
                                                     -1,
                                                     -1,
                                                     8,
+                                                    12,
                                                     12);
 
   nr_rlc_entity_t *rx_entity = new_nr_rlc_entity_am(100,
@@ -95,6 +97,7 @@ TEST(nr_rlc_am_entity, test_segmentation_reassembly)
                                                     -1,
                                                     -1,
                                                     8,
+                                                    12,
                                                     12);
   char buf[30] = {0};
   snprintf(buf, sizeof(buf), "%s", "Message");
@@ -137,6 +140,7 @@ TEST(nr_rlc_am_entity, test_ack_out_of_order)
                                                     4,
                                                     -1,
                                                     8,
+                                                    12,
                                                     12);
 
   nr_rlc_entity_t *rx_entity = new_nr_rlc_entity_am(100,
@@ -153,6 +157,7 @@ TEST(nr_rlc_am_entity, test_ack_out_of_order)
                                                     4,
                                                     -1,
                                                     8,
+                                                    12,
                                                     12);
 
   char buf[30] = {0};
@@ -228,6 +233,7 @@ TEST(nr_rlc_am_entity, test_receiver_reassembly_timer)
                                 -1,
                                 -1,
                                 8,
+                                12,
                                 12);
   };
   nr_rlc_entity_t *tx_entity = create_entity();
@@ -286,6 +292,7 @@ TEST(nr_rlc_am_entity, test_status_size_cache)
                                                  -1,
                                                  -1,
                                                  8,
+                                                 12,
                                                  12);
   // Complete SDUs with 12-bit SNs. SN 1 requests STATUS while SN 0 is missing.
   char polled_sn1[] = {static_cast<char>(0xc0), 1, 'B', '\0'};
@@ -304,14 +311,6 @@ TEST(nr_rlc_am_entity, test_status_size_cache)
   EXPECT_EQ(entity->buffer_status(entity, 2).status_size, 0);
   EXPECT_EQ(entity->buffer_status(entity, sizeof(status)).status_size, 5);
 
-  // The NACK size depends on the configured SN width.
-  int sn_field_length = 18;
-  nr_rlc_entity_am_reconfigure(entity, 5, 35, 10, -1, -1, 8, &sn_field_length);
-  EXPECT_EQ(entity->buffer_status(entity, sizeof(status)).status_size, 6);
-  sn_field_length = 12;
-  nr_rlc_entity_am_reconfigure(entity, 5, 35, 10, -1, -1, 8, &sn_field_length);
-  EXPECT_EQ(entity->buffer_status(entity, sizeof(status)).status_size, 5);
-
   // Filling the gap invalidates the cached NACK size.
   entity->recv_pdu(entity, sn0, sizeof(sn0));
   EXPECT_EQ(entity->buffer_status(entity, sizeof(status)).status_size, 3);
@@ -325,6 +324,124 @@ TEST(nr_rlc_am_entity, test_status_size_cache)
   entity->reestablishment(entity);
   EXPECT_EQ(entity->buffer_status(entity, sizeof(status)).status_size, 0);
   entity->delete_entity(entity);
+}
+
+static nr_rlc_entity_t *new_am(int rx_sn_length, int tx_sn_length)
+{
+  return new_nr_rlc_entity_am(100000,
+                              100000,
+                              deliver_sdu,
+                              NULL,
+                              sdu_successful_delivery,
+                              NULL,
+                              max_retx_reached,
+                              NULL,
+                              45,
+                              35,
+                              0,
+                              1, // poll in each PDU
+                              -1,
+                              8,
+                              rx_sn_length,
+                              tx_sn_length);
+}
+
+// num_sdus from tx to rx in segments, one PDU out of 5 is lost once; rx also has data, sent with the STATUS PDUs
+static void exchange(nr_rlc_entity_t *tx, nr_rlc_entity_t *rx, int num_sdus)
+{
+  sdu_delivered_count = 0;
+  sdu_acked_count = 0;
+  uint64_t now = 1;
+  char sdu[50] = "SDU";
+  char pdu[100];
+  for (int i = 0; i < 20 * num_sdus && sdu_acked_count < 2 * num_sdus; i++) {
+    tx->set_time(tx, now);
+    rx->set_time(rx, now);
+    now += 10;
+    if (i < num_sdus) {
+      tx->recv_sdu(tx, sdu, sizeof(sdu), i);
+      rx->recv_sdu(rx, sdu, sizeof(sdu), i);
+    }
+    int size = tx->generate_pdu(tx, pdu, 40);
+    if (size > 0 && i % 5 != 3)
+      rx->recv_pdu(rx, pdu, size);
+    size = rx->generate_pdu(rx, pdu, sizeof(pdu));
+    if (size > 0)
+      tx->recv_pdu(tx, pdu, size);
+  }
+  EXPECT_EQ(sdu_delivered_count, 2 * num_sdus);
+  EXPECT_EQ(sdu_acked_count, 2 * num_sdus);
+}
+
+// sn-FieldLength is configured separately in DL and UL
+TEST(nr_rlc_am_entity, test_sn_length_per_direction)
+{
+  nr_rlc_entity_t *ue = new_am(18, 12);
+  nr_rlc_entity_t *gnb = new_am(12, 18);
+  // more than the SNs of 12 bits
+  exchange(gnb, ue, 5000);
+  exchange(ue, gnb, 5000);
+  // the lengths are exchanged: the entities start again from SN 0
+  nr_rlc_entity_am_reconfigure(ue, 45, 35, 0, 1, -1, 8, 12, 18);
+  nr_rlc_entity_am_reconfigure(gnb, 45, 35, 0, 1, -1, 8, 18, 12);
+  exchange(gnb, ue, 5000);
+  // no SN length in the reconfiguration: no change
+  nr_rlc_entity_am_reconfigure(ue, 45, 35, 0, 1, -1, 8, 0, 0);
+  exchange(ue, gnb, 100);
+  ue->delete_entity(ue);
+  gnb->delete_entity(gnb);
+}
+
+// the size of the NACKs is the one of the SNs received
+TEST(nr_rlc_am_entity, test_status_size_18_bits)
+{
+  nr_rlc_entity_t *entity = new_am(18, 12);
+  // complete SDU with SN 1 and poll
+  char polled_sn1[] = {static_cast<char>(0xc0), 0, 1, 'B', '\0'};
+  entity->set_time(entity, 1);
+  entity->recv_pdu(entity, polled_sn1, sizeof(polled_sn1));
+  entity->set_time(entity, 37);
+  EXPECT_EQ(entity->buffer_status(entity, 16).status_size, 6);
+  entity->delete_entity(entity);
+}
+
+TEST(nr_rlc_um_entity, test_sn_length_per_direction)
+{
+  nr_rlc_entity_t *a = new_nr_rlc_entity_um(1000, 1000, deliver_sdu, NULL, 35, 6, 12);
+  nr_rlc_entity_t *b = new_nr_rlc_entity_um(1000, 1000, deliver_sdu, NULL, 35, 12, 6);
+  sdu_delivered_count = 0;
+  char sdu[50] = "SDU";
+  char pdu[100];
+  for (int i = 0; i < 200; i++) {
+    a->recv_sdu(a, sdu, sizeof(sdu), i);
+    b->recv_sdu(b, sdu, sizeof(sdu), i);
+    for (int size; (size = a->generate_pdu(a, pdu, 30)) > 0;)
+      b->recv_pdu(b, pdu, size);
+    for (int size; (size = b->generate_pdu(b, pdu, 30)) > 0;)
+      a->recv_pdu(a, pdu, size);
+  }
+  EXPECT_EQ(sdu_delivered_count, 400);
+  a->delete_entity(a);
+  b->delete_entity(b);
+}
+
+TEST(nr_rlc_um_entity, test_unidirectional)
+{
+  nr_rlc_entity_t *tx = new_nr_rlc_entity_um(1000, 1000, deliver_sdu, NULL, 35, 0, 12);
+  nr_rlc_entity_t *rx = new_nr_rlc_entity_um(1000, 1000, deliver_sdu, NULL, 35, 12, 0);
+  sdu_delivered_count = 0;
+  char sdu[50] = "SDU";
+  char pdu[100];
+  tx->recv_sdu(tx, sdu, sizeof(sdu), 0);
+  for (int size; (size = tx->generate_pdu(tx, pdu, 30)) > 0;) {
+    rx->recv_pdu(rx, pdu, size);
+    tx->recv_pdu(tx, pdu, size); // dropped
+  }
+  rx->recv_sdu(rx, sdu, sizeof(sdu), 0); // dropped
+  EXPECT_EQ(rx->buffer_status(rx, 100).tx_size, 0);
+  EXPECT_EQ(sdu_delivered_count, 1);
+  tx->delete_entity(tx);
+  rx->delete_entity(rx);
 }
 
 int main(int argc, char **argv)

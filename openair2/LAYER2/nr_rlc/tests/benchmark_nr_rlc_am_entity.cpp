@@ -49,6 +49,7 @@ static void BM_nr_rlc_am_entity(benchmark::State &state)
                                                     4,
                                                     -1,
                                                     8,
+                                                    12,
                                                     12);
 
   nr_rlc_entity_t *rx_entity = new_nr_rlc_entity_am(10000,
@@ -65,6 +66,7 @@ static void BM_nr_rlc_am_entity(benchmark::State &state)
                                                     4,
                                                     -1,
                                                     8,
+                                                    12,
                                                     12);
 
   char message[] = "Message to the other RLC AM entity.";
@@ -114,9 +116,9 @@ static void BM_nr_rlc_am_status_ack(benchmark::State &state, bool deferred)
   static char sdu[1400], pdu[2000], status[65536];
   for (auto _ : state) {
     nr_rlc_entity_t *tx = new_nr_rlc_entity_am(1 << 30, 1 << 30, deliver_sdu, NULL, sdu_successful_delivery, NULL,
-                                               max_retx_reached, NULL, 45, 35, 0, -1, -1, 8, 18);
+                                               max_retx_reached, NULL, 45, 35, 0, -1, -1, 8, 18, 18);
     nr_rlc_entity_t *rx = new_nr_rlc_entity_am(1 << 30, 1 << 30, deliver_sdu, NULL, sdu_successful_delivery, NULL,
-                                               max_retx_reached, NULL, 45, 35, 0, -1, -1, 8, 18);
+                                               max_retx_reached, NULL, 45, 35, 0, -1, -1, 8, 18, 18);
     for (int i = 0; i < state.range(0); i++)
       tx->recv_sdu(tx, sdu, sizeof(sdu), i);
     int size;

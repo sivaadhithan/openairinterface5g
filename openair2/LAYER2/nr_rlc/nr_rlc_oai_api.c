@@ -691,6 +691,80 @@ void nr_rlc_reestablish_entity(int ue_id, int lc_id)
   nr_rlc_manager_unlock_ue(ue);
 }
 
+/* Values of an RLC bearer configuration, seen from this side (UE or gNB) */
+typedef struct {
+  int t_poll_retransmit;
+  int t_reassembly;
+  int t_status_prohibit;
+  int poll_pdu;
+  int poll_byte;
+  int max_retx_threshold;
+  int rx_sn_length; // 0: absent
+  int tx_sn_length; // 0: absent
+} rlc_values_t;
+
+static void set_sn_lengths(rlc_values_t *v, int dl, int ul)
+{
+  const bool is_gnb = nr_rlc_manager_get_gnb_flag(nr_rlc_ue_manager);
+  v->rx_sn_length = is_gnb ? ul : dl;
+  v->tx_sn_length = is_gnb ? dl : ul;
+}
+
+static rlc_values_t get_am_values(const struct NR_RLC_Config__am *am)
+{
+  rlc_values_t v = {
+      .t_poll_retransmit = decode_t_poll_retransmit(am->ul_AM_RLC.t_PollRetransmit),
+      .t_reassembly = decode_t_reassembly(am->dl_AM_RLC.t_Reassembly),
+      .t_status_prohibit = decode_t_status_prohibit(am->dl_AM_RLC.t_StatusProhibit),
+      .poll_pdu = decode_poll_pdu(am->ul_AM_RLC.pollPDU),
+      .poll_byte = decode_poll_byte(am->ul_AM_RLC.pollByte),
+      .max_retx_threshold = decode_max_retx_threshold(am->ul_AM_RLC.maxRetxThreshold),
+  };
+  const NR_SN_FieldLengthAM_t *dl = am->dl_AM_RLC.sn_FieldLength;
+  const NR_SN_FieldLengthAM_t *ul = am->ul_AM_RLC.sn_FieldLength;
+  set_sn_lengths(&v, dl ? decode_sn_field_length_am(*dl) : 0, ul ? decode_sn_field_length_am(*ul) : 0);
+  return v;
+}
+
+/* default SRB configuration of TS 38.331 9.2.1 */
+static rlc_values_t get_default_srb_values(void)
+{
+  return (rlc_values_t){.t_poll_retransmit = 45,
+                        .t_reassembly = 35,
+                        .t_status_prohibit = 0,
+                        .poll_pdu = -1,
+                        .poll_byte = -1,
+                        .max_retx_threshold = 8,
+                        .rx_sn_length = 12,
+                        .tx_sn_length = 12};
+}
+
+static bool get_um_values(const NR_RLC_Config_t *r, rlc_values_t *v)
+{
+  const NR_DL_UM_RLC_t *dl = NULL;
+  const NR_UL_UM_RLC_t *ul = NULL;
+  switch (r->present) {
+    case NR_RLC_Config_PR_um_Bi_Directional:
+      dl = &r->choice.um_Bi_Directional->dl_UM_RLC;
+      ul = &r->choice.um_Bi_Directional->ul_UM_RLC;
+      break;
+    case NR_RLC_Config_PR_um_Uni_Directional_DL:
+      dl = &r->choice.um_Uni_Directional_DL->dl_UM_RLC;
+      break;
+    case NR_RLC_Config_PR_um_Uni_Directional_UL:
+      ul = &r->choice.um_Uni_Directional_UL->ul_UM_RLC;
+      break;
+    default:
+      return false;
+  }
+  // the timer of the UL reassembly, in the gNB, is not in the configuration of the UE: 35 ms without DL
+  *v = (rlc_values_t){.t_reassembly = dl ? decode_t_reassembly(dl->t_Reassembly) : 35};
+  set_sn_lengths(v,
+                 dl && dl->sn_FieldLength ? decode_sn_field_length_um(*dl->sn_FieldLength) : 0,
+                 ul && ul->sn_FieldLength ? decode_sn_field_length_um(*ul->sn_FieldLength) : 0);
+  return true;
+}
+
 void nr_rlc_reconfigure_entity(int ue_id, int lc_id, NR_RLC_Config_t *rlc_Config)
 {
   nr_rlc_ue_t *ue = nr_rlc_manager_find_ue(nr_rlc_ue_manager, ue_id);
@@ -701,108 +775,39 @@ void nr_rlc_reconfigure_entity(int ue_id, int lc_id, NR_RLC_Config_t *rlc_Config
   }
 
   nr_rlc_entity_t *rb = get_rlc_entity_from_lcid(ue, lc_id);
-  if (rlc_Config) {
-    AssertFatal(rb->stats.mode != NR_RLC_TM, "Cannot reconfigure TM mode\n");
-    if (rb->stats.mode == NR_RLC_AM) {
-      AssertFatal(rlc_Config->present == NR_RLC_Config_PR_am, "Invalid RLC Config type\n");
-      struct NR_RLC_Config__am *am = rlc_Config->choice.am;
-      int t_reassembly = decode_t_reassembly(am->dl_AM_RLC.t_Reassembly);
-      int t_status_prohibit = decode_t_status_prohibit(am->dl_AM_RLC.t_StatusProhibit);
-      int t_poll_retransmit = decode_t_poll_retransmit(am->ul_AM_RLC.t_PollRetransmit);
-      int poll_pdu = decode_poll_pdu(am->ul_AM_RLC.pollPDU);
-      int poll_byte = decode_poll_byte(am->ul_AM_RLC.pollByte);
-      int max_retx_threshold = decode_max_retx_threshold(am->ul_AM_RLC.maxRetxThreshold);
-      int _sn_field_length;
-      int *sn_field_length = NULL;
-      if (am->dl_AM_RLC.sn_FieldLength) {
-        AssertFatal(am->ul_AM_RLC.sn_FieldLength != NULL, "Cannot handle different sn_FieldLength for DL and UL\n");
-        if (am->ul_AM_RLC.sn_FieldLength) {
-          AssertFatal(*am->dl_AM_RLC.sn_FieldLength == *am->ul_AM_RLC.sn_FieldLength,
-                      "Cannot handle different sn_FieldLength for DL and UL\n");
-          _sn_field_length = decode_sn_field_length_am(*am->dl_AM_RLC.sn_FieldLength);
-          sn_field_length = &_sn_field_length;
-        }
-      } else
-        AssertFatal(am->ul_AM_RLC.sn_FieldLength == NULL, "Cannot handle different sn_FieldLength for DL and UL\n");
-      nr_rlc_entity_am_reconfigure(rb,
-                                   t_poll_retransmit,
-                                   t_reassembly,
-                                   t_status_prohibit,
-                                   poll_pdu,
-                                   poll_byte,
-                                   max_retx_threshold,
-                                   sn_field_length);
-    } else { // UM
-      AssertFatal(rlc_Config->present == NR_RLC_Config_PR_um_Bi_Directional, "Invalid RLC Config type\n");
-      struct NR_RLC_Config__um_Bi_Directional *um = rlc_Config->choice.um_Bi_Directional;
-      int t_reassembly = decode_t_reassembly(um->dl_UM_RLC.t_Reassembly);
-      int _sn_field_length;
-      int *sn_field_length = NULL;
-      if (um->dl_UM_RLC.sn_FieldLength) {
-        AssertFatal(um->ul_UM_RLC.sn_FieldLength != NULL, "Cannot handle different sn_FieldLength for DL and UL\n");
-        if (um->ul_UM_RLC.sn_FieldLength) {
-          AssertFatal(*um->dl_UM_RLC.sn_FieldLength == *um->ul_UM_RLC.sn_FieldLength,
-                      "Cannot handle different sn_FieldLength for DL and UL\n");
-          _sn_field_length = decode_sn_field_length_um(*um->dl_UM_RLC.sn_FieldLength);
-          sn_field_length = &_sn_field_length;
-        }
-      } else
-        AssertFatal(um->ul_UM_RLC.sn_FieldLength == NULL, "Cannot handle different sn_FieldLength for DL and UL\n");
-      nr_rlc_entity_um_reconfigure(rb, t_reassembly, sn_field_length);
-    }
-  } else {
-    AssertFatal(rb->stats.mode == NR_RLC_AM, "Invalid RLC mode\n");
-    // default values as in 9.2.1 of 38.331
-    int sn_field_length = 12;
+  rlc_values_t v;
+  if (!rb) {
+    LOG_E(RLC, "UE %d: no RLC entity found (channel ID %d) for reconfiguration\n", ue_id, lc_id);
+  } else if (rb->stats.mode == NR_RLC_AM && (!rlc_Config || rlc_Config->present == NR_RLC_Config_PR_am)) {
+    v = rlc_Config ? get_am_values(rlc_Config->choice.am) : get_default_srb_values();
     nr_rlc_entity_am_reconfigure(rb,
-                                 45, //t_poll_retransmit
-                                 35, //t_reassembly
-                                 0, //t_status_prohibit
-                                 -1, //poll_pdu
-                                 -1, //poll_byte
-                                 8, //max_retx_threshold
-                                 &sn_field_length);
+                                 v.t_poll_retransmit,
+                                 v.t_reassembly,
+                                 v.t_status_prohibit,
+                                 v.poll_pdu,
+                                 v.poll_byte,
+                                 v.max_retx_threshold,
+                                 v.rx_sn_length,
+                                 v.tx_sn_length);
+  } else if (rb->stats.mode == NR_RLC_UM && rlc_Config && get_um_values(rlc_Config, &v)) {
+    nr_rlc_entity_um_reconfigure(rb, v.t_reassembly, v.rx_sn_length, v.tx_sn_length);
+  } else {
+    LOG_E(RLC, "UE %d channel ID %d: the reconfiguration is not for the RLC mode of the bearer, ignored\n", ue_id, lc_id);
   }
   nr_rlc_manager_unlock_ue(ue);
 }
 
 void nr_rlc_add_srb(int ue_id, int srb_id, const NR_RLC_BearerConfig_t *rlc_BearerConfig)
 {
-  NR_RLC_Config_t *r = rlc_BearerConfig->rlc_Config;
-  int t_status_prohibit;
-  int t_poll_retransmit;
-  int poll_pdu;
-  int poll_byte;
-  int max_retx_threshold;
-  int t_reassembly;
-  int sn_field_length;
-
+  const NR_RLC_Config_t *r = rlc_BearerConfig->rlc_Config;
   LOG_D(RLC, "Trying to add SRB %d\n", srb_id);
   AssertFatal(srb_id > 0 && srb_id < 4, "Invalid srb id %d\n", srb_id);
 
-  if (r && r->present == NR_RLC_Config_PR_am) {
-    struct NR_RLC_Config__am *am;
-    am = r->choice.am;
-    t_reassembly = decode_t_reassembly(am->dl_AM_RLC.t_Reassembly);
-    t_status_prohibit = decode_t_status_prohibit(am->dl_AM_RLC.t_StatusProhibit);
-    t_poll_retransmit = decode_t_poll_retransmit(am->ul_AM_RLC.t_PollRetransmit);
-    poll_pdu = decode_poll_pdu(am->ul_AM_RLC.pollPDU);
-    poll_byte = decode_poll_byte(am->ul_AM_RLC.pollByte);
-    max_retx_threshold = decode_max_retx_threshold(am->ul_AM_RLC.maxRetxThreshold);
-    if (*am->dl_AM_RLC.sn_FieldLength != *am->ul_AM_RLC.sn_FieldLength) {
-      LOG_E(RLC, "%s:%d:%s: fatal\n", __FILE__, __LINE__, __FUNCTION__);
-      exit(1);
-    }
-    sn_field_length = decode_sn_field_length_am(*am->dl_AM_RLC.sn_FieldLength);
-  } else {
-    // default values as in 9.2.1 of 38.331
-    t_reassembly = 35;
-    t_status_prohibit = 0;
-    t_poll_retransmit = 45;
-    poll_pdu = -1;
-    poll_byte = -1;
-    max_retx_threshold = 8;
-    sn_field_length = 12;
+  const bool is_am = r && r->present == NR_RLC_Config_PR_am;
+  const rlc_values_t v = is_am ? get_am_values(r->choice.am) : get_default_srb_values();
+  if (v.rx_sn_length == 0 || v.tx_sn_length == 0) {
+    LOG_E(RLC, "UE %d SRB %d: no sn-FieldLength, mandatory at the setup of the bearer: not added\n", ue_id, srb_id);
+    return;
   }
 
   nr_rlc_ue_t *ue = nr_rlc_manager_get_ue(nr_rlc_ue_manager, ue_id);
@@ -821,10 +826,10 @@ void nr_rlc_add_srb(int ue_id, int srb_id, const NR_RLC_BearerConfig_t *rlc_Bear
                                                       deliver_sdu, ue,
                                                       successful_delivery, ue,
                                                       max_retx_reached, ue,
-                                                      t_poll_retransmit,
-                                                      t_reassembly, t_status_prohibit,
-                                                      poll_pdu, poll_byte, max_retx_threshold,
-                                                      sn_field_length);
+                                                      v.t_poll_retransmit,
+                                                      v.t_reassembly, v.t_status_prohibit,
+                                                      v.poll_pdu, v.poll_byte, v.max_retx_threshold,
+                                                      v.rx_sn_length, v.tx_sn_length);
     nr_rlc_ue_add_srb_rlc_entity(ue, srb_id, nr_rlc_am);
 
     LOG_I(RLC, "Added srb %d to UE %d\n", srb_id, ue_id);
@@ -834,39 +839,13 @@ void nr_rlc_add_srb(int ue_id, int srb_id, const NR_RLC_BearerConfig_t *rlc_Bear
 
 static void add_drb_am(int ue_id, int drb_id, const NR_RLC_BearerConfig_t *rlc_BearerConfig)
 {
-  struct NR_RLC_Config *r = rlc_BearerConfig->rlc_Config;
-
-  int t_status_prohibit;
-  int t_poll_retransmit;
-  int poll_pdu;
-  int poll_byte;
-  int max_retx_threshold;
-  int t_reassembly;
-  int sn_field_length;
-
   AssertFatal(drb_id > 0 && drb_id <= MAX_DRBS_PER_UE,
               "Invalid DRB ID %d\n", drb_id);
 
-  switch (r->present) {
-  case NR_RLC_Config_PR_am: {
-    struct NR_RLC_Config__am *am;
-    am = r->choice.am;
-    t_reassembly       = decode_t_reassembly(am->dl_AM_RLC.t_Reassembly);
-    t_status_prohibit  = decode_t_status_prohibit(am->dl_AM_RLC.t_StatusProhibit);
-    t_poll_retransmit  = decode_t_poll_retransmit(am->ul_AM_RLC.t_PollRetransmit);
-    poll_pdu           = decode_poll_pdu(am->ul_AM_RLC.pollPDU);
-    poll_byte          = decode_poll_byte(am->ul_AM_RLC.pollByte);
-    max_retx_threshold = decode_max_retx_threshold(am->ul_AM_RLC.maxRetxThreshold);
-    if (*am->dl_AM_RLC.sn_FieldLength != *am->ul_AM_RLC.sn_FieldLength) {
-      LOG_E(RLC, "%s:%d:%s: fatal\n", __FILE__, __LINE__, __FUNCTION__);
-      exit(1);
-    }
-    sn_field_length    = decode_sn_field_length_am(*am->dl_AM_RLC.sn_FieldLength);
-    break;
-  }
-  default:
-    LOG_E(RLC, "%s:%d:%s: fatal error\n", __FILE__, __LINE__, __FUNCTION__);
-    exit(1);
+  const rlc_values_t v = get_am_values(rlc_BearerConfig->rlc_Config->choice.am);
+  if (v.rx_sn_length == 0 || v.tx_sn_length == 0) {
+    LOG_E(RLC, "UE %d DRB %d: no sn-FieldLength, mandatory at the setup of the bearer: not added\n", ue_id, drb_id);
+    return;
   }
 
   nr_rlc_ue_t *ue = nr_rlc_manager_get_ue(nr_rlc_ue_manager, ue_id);
@@ -885,10 +864,10 @@ static void add_drb_am(int ue_id, int drb_id, const NR_RLC_BearerConfig_t *rlc_B
                                                       deliver_sdu, ue,
                                                       successful_delivery, ue,
                                                       max_retx_reached, ue,
-                                                      t_poll_retransmit,
-                                                      t_reassembly, t_status_prohibit,
-                                                      poll_pdu, poll_byte, max_retx_threshold,
-                                                      sn_field_length);
+                                                      v.t_poll_retransmit,
+                                                      v.t_reassembly, v.t_status_prohibit,
+                                                      v.poll_pdu, v.poll_byte, v.max_retx_threshold,
+                                                      v.rx_sn_length, v.tx_sn_length);
     nr_rlc_ue_add_drb_rlc_entity(ue, drb_id, nr_rlc_am);
 
     LOG_I(RLC, "Added drb %d to UE %d\n", drb_id, ue_id);
@@ -952,7 +931,7 @@ static void add_drb_am_sl(int src_id, int drb_id, const NR_SL_RLC_BearerConfig_r
                                      t_poll_retransmit,
                                      t_reassembly, t_status_prohibit,
                                      poll_pdu, poll_byte, max_retx_threshold,
-                                     sn_field_length);
+                                     sn_field_length, sn_field_length);
     nr_rlc_ue_add_drb_rlc_entity(ue, drb_id, nr_rlc_am);
 
     LOG_I(RLC, "%s:%d:%s: added drb %d to UE with SRCID 0x%x\n", __FILE__, __LINE__, __FUNCTION__, drb_id, src_id);
@@ -962,29 +941,18 @@ static void add_drb_am_sl(int src_id, int drb_id, const NR_SL_RLC_BearerConfig_r
 
 static void add_drb_um(int ue_id, int drb_id, const NR_RLC_BearerConfig_t *rlc_BearerConfig)
 {
-  struct NR_RLC_Config *r = rlc_BearerConfig->rlc_Config;
-
-  int sn_field_length;
-  int t_reassembly;
-
   AssertFatal(drb_id > 0 && drb_id <= MAX_DRBS_PER_UE,
               "Invalid DRB ID %d\n", drb_id);
 
-  switch (r->present) {
-  case NR_RLC_Config_PR_um_Bi_Directional: {
-    struct NR_RLC_Config__um_Bi_Directional *um;
-    um = r->choice.um_Bi_Directional;
-    t_reassembly = decode_t_reassembly(um->dl_UM_RLC.t_Reassembly);
-    if (*um->dl_UM_RLC.sn_FieldLength != *um->ul_UM_RLC.sn_FieldLength) {
-      LOG_E(RLC, "%s:%d:%s: fatal\n", __FILE__, __LINE__, __FUNCTION__);
-      exit(1);
-    }
-    sn_field_length = decode_sn_field_length_um(*um->dl_UM_RLC.sn_FieldLength);
-    break;
-  }
-  default:
-    LOG_E(RLC, "%s:%d:%s: fatal error\n", __FILE__, __LINE__, __FUNCTION__);
-    exit(1);
+  rlc_values_t v;
+  const NR_RLC_Config_t *r = rlc_BearerConfig->rlc_Config;
+  const bool is_um = get_um_values(r, &v);
+  DevAssert(is_um);
+  // one direction only in a unidirectional bearer
+  const int num_directions = (v.rx_sn_length != 0) + (v.tx_sn_length != 0);
+  if (num_directions != (r->present == NR_RLC_Config_PR_um_Bi_Directional ? 2 : 1)) {
+    LOG_E(RLC, "UE %d DRB %d: no sn-FieldLength, mandatory at the setup of the bearer: not added\n", ue_id, drb_id);
+    return;
   }
 
   nr_rlc_ue_t *ue = nr_rlc_manager_get_ue(nr_rlc_ue_manager, ue_id);
@@ -1001,8 +969,9 @@ static void add_drb_um(int ue_id, int drb_id, const NR_RLC_BearerConfig_t *rlc_B
     nr_rlc_entity_t *nr_rlc_um = new_nr_rlc_entity_um(RLC_RX_MAXSIZE,
                                                       RLC_TX_MAXSIZE,
                                                       deliver_sdu, ue,
-                                                      t_reassembly,
-                                                      sn_field_length);
+                                                      v.t_reassembly,
+                                                      v.rx_sn_length,
+                                                      v.tx_sn_length);
     nr_rlc_ue_add_drb_rlc_entity(ue, drb_id, nr_rlc_um);
 
     LOG_D(RLC, "Added drb %d to UE %d\n", drb_id, ue_id);
@@ -1052,6 +1021,7 @@ static void add_drb_um_sl(int src_id, int drb_id, const NR_SL_RLC_BearerConfig_r
                                      RLC_TX_MAXSIZE,
                                      deliver_sdu, ue,
                                      t_reassembly,
+                                     sn_field_length,
                                      sn_field_length);
     nr_rlc_ue_add_drb_rlc_entity(ue, drb_id, nr_rlc_um);
 
@@ -1067,6 +1037,8 @@ void nr_rlc_add_drb(int ue_id, int drb_id, const NR_RLC_BearerConfig_t *rlc_Bear
     add_drb_am(ue_id, drb_id, rlc_BearerConfig);
     break;
   case NR_RLC_Config_PR_um_Bi_Directional:
+  case NR_RLC_Config_PR_um_Uni_Directional_DL:
+  case NR_RLC_Config_PR_um_Uni_Directional_UL:
     add_drb_um(ue_id, drb_id, rlc_BearerConfig);
     break;
   default:
